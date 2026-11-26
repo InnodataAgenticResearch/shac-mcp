@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install dev tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff mypy pytest pytest-cov pytest-randomly
+          python -m pip install --no-deps -e .
+      - name: Format, lint, type-check, and 2x randomized 100%-coverage tests
+        run: |
+          ruff format --check src tests
+          ruff check src tests
+          mypy --strict src tests
+          pytest
+          pytest
+      - name: Non-Nix wheel build & stdio MCP smoke test
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          printf '%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | shac-mcp | python -c 'import json,sys; msgs=[json.loads(l) for l in sys.stdin]; assert len(msgs)==2 and msgs[0]["result"]["serverInfo"]["name"]=="shac-mcp" and len(msgs[1]["result"]["tools"])==4'
+
+  trivy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  nix:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Run Nix flake check
+        run: nix flake check -L

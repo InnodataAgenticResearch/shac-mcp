@@ -1,0 +1,45 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1795234589,
+        "narHash": "sha256-f/VVvxf5RsQgWVhUtefoca5ktVg0DA2bnkMOcmSnozo=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "2786a2a72088ecf32aea5b3ec52099e6a7cff78f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "shac-src": "shac-src"
+      }
+    },
+    "shac-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1790963685,
+        "narHash": "sha256-k+MYTQ5wp+ucT8CV2hZSxqnqjYjI6aY8tVZWztz+Xz0=",
+        "owner": "shac-project",
+        "repo": "shac",
+        "rev": "63c0571f70f71c533d5ce623fb30a4d8813f24af",
+        "type": "github"
+      },
+      "original": {
+        "owner": "shac-project",
+        "repo": "shac",
+        "rev": "63c0571f70f71c533d5ce623fb30a4d8813f24af",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

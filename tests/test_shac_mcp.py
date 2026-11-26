@@ -1,0 +1,1083 @@
+"""Deterministic 100%-coverage unit tests for `shac_mcp`."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+from shac_mcp import __version__
+from shac_mcp.author import (
+    CommandResult,
+    _append_unit_test_to_test_source,
+    _inject_rule_into_policy_source,
+    author_shac_rule,
+    discover_existing_rule_names,
+    render_sandbox_test_star,
+    resolve_shac_bin,
+    validate_monotonic_authority,
+)
+from shac_mcp.cutover import (
+    default_command_runner,
+    run_binary_cutover,
+    validate_health_url,
+    verify_binary_store_purity,
+)
+from shac_mcp.cutover import (
+    main as cutover_main,
+)
+from shac_mcp.server import (
+    dispatch_tool_call,
+    handle_mcp_message,
+    list_shac_rules,
+    parse_shac_output,
+    run_shac_check,
+    run_shac_fix,
+    serve_stdio,
+)
+from shac_mcp.server import (
+    main as server_main,
+)
+
+
+def _seed_sample_repo(root: Path) -> None:
+    (root / "checks").mkdir(parents=True, exist_ok=True)
+    (root / "shac.textproto").write_text(
+        'min_shac_version: "0.1.46"\nallow_network: false\n',
+        encoding="utf-8",
+    )
+    (root / "shac.star").write_text(
+        'load("//checks/policy.star", "register_policy_checks")\n\n'
+        "def root_only_check(ctx):\n"
+        '    """Root check docstring."""\n'
+        "    pass\n\n"
+        "register_policy_checks()\n"
+        "shac.register_check(root_only_check)\n",
+        encoding="utf-8",
+    )
+    (root / "checks" / "policy.star").write_text(
+        "def no_tracked_env(ctx):\n"
+        '    """Tracked .env must not exist."""\n'
+        "    for p in ctx.scm.all_files():\n"
+        '        if p == ".env":\n'
+        '            ctx.emit.finding(level = "error", filepath = p, message = "forbidden")\n\n'
+        "def register_policy_checks():\n"
+        "    for impl in [\n"
+        "        no_tracked_env,\n"
+        "    ]:\n"
+        "        shac.register_check(impl)\n",
+        encoding="utf-8",
+    )
+    (root / "checks" / "policy_test.star").write_text(
+        'load(\n    "//checks/policy.star",\n    "no_tracked_env",\n)\n\n'
+        "def test_no_tracked_env():\n"
+        "    res = testing.run(no_tracked_env, files = {})\n"
+        "    asserts.eq(res.findings, ())\n",
+        encoding="utf-8",
+    )
+
+
+def test_resolve_shac_bin() -> None:
+    assert resolve_shac_bin({"SHAC_BIN": "/nix/store/abc-shac/bin/shac"}) == (
+        "/nix/store/abc-shac/bin/shac"
+    )
+    assert resolve_shac_bin({"SHAC_BIN": "   "}) == "shac"
+    assert resolve_shac_bin({}) == "shac"
+
+
+def test_discover_and_list_shac_rules(tmp_path: Path) -> None:
+    empty_info = list_shac_rules(tmp_path)
+    assert empty_info["rule_count"] == 0
+    assert discover_existing_rule_names(tmp_path) == set()
+
+    _seed_sample_repo(tmp_path)
+    names = discover_existing_rule_names(tmp_path)
+    assert "no_tracked_env" in names
+    assert "root_only_check" in names
+
+    info = list_shac_rules(tmp_path)
+    assert info["rule_count"] == 2
+    assert info["tested_rule_count"] == 1
+    by_name = {r["name"]: r for r in info["rules"]}
+    assert by_name["no_tracked_env"]["has_unit_test"] is True
+    assert by_name["no_tracked_env"]["docstring"] == "Tracked .env must not exist."
+    assert by_name["root_only_check"]["has_unit_test"] is False
+
+
+def test_parse_shac_output_and_run_check_and_fix(tmp_path: Path) -> None:
+    sample_out = (
+        "- no_tracked_env (success in 2ms)\n"
+        "- checks/policy_test.star:test_no_tracked_env (passed in 1ms)\n"
+        "[no_tracked_env/error] .env:12:4: Forbidden file\n"
+        "[ruff_check/warning] app.py: No line number\n"
+        "unrelated line\n"
+    )
+    checks, findings = parse_shac_output(sample_out)
+    assert len(checks) == 2
+    assert checks[0]["name"] == "no_tracked_env"
+    assert checks[0]["duration"] == "2ms"
+    assert len(findings) == 2
+    assert findings[0]["line"] == 12
+    assert findings[0]["col"] == 4
+    assert findings[1]["line"] == 0
+    assert findings[1]["col"] == 0
+
+    def fake_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        assert cwd == tmp_path
+        if "check" in cmd:
+            return CommandResult(0, "- no_tracked_env (success in 1ms)\n", "")
+        if "test" in cmd:
+            return CommandResult(
+                0, "- checks/policy_test.star:test_no_tracked_env (passed in 1ms)\n", ""
+            )
+        if "fmt" in cmd or "fix" in cmd:
+            return CommandResult(0, "", "")
+        return CommandResult(0, " checks/policy.star | 2 ++\n", "")
+
+    res_all = run_shac_check(tmp_path, fake_runner, all_files=True, run_tests=True, shac_bin="shac")
+    assert res_all["ok"] is True
+    assert len(res_all["checks"]) == 1
+    assert len(res_all["tests"]) == 1
+
+    res_changed_only = run_shac_check(
+        tmp_path, fake_runner, all_files=False, run_tests=False, shac_bin="shac"
+    )
+    assert res_changed_only["ok"] is True
+    assert res_changed_only["tests"] == []
+
+    fix_res = run_shac_fix(tmp_path, fake_runner, shac_bin="shac")
+    assert fix_res["ok"] is True
+    assert "checks/policy.star" in fix_res["git_diff_stat"]
+
+
+def test_validate_monotonic_authority_rejections(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="Bad-Name",
+        starlark_body="def Bad(ctx):\n    ctx.emit.finding(level='error', message='x')",
+        target_file="checks/policy.star",
+    )
+    assert not ok and "Invalid rule_name" in msg
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="valid_rule",
+        starlark_body="def valid_rule(ctx):\n    ctx.emit.finding(level='error', message='x')",
+        target_file="../outside.star",
+    )
+    assert not ok and "relative repo path" in msg
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="valid_rule",
+        starlark_body="def valid_rule(ctx):\n    ctx.emit.finding(level='error', message='x')",
+        target_file="shac.textproto",
+    )
+    assert not ok and "immutable" in msg
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="valid_rule",
+        starlark_body="def valid_rule(ctx):\n    ctx.emit.finding(level='error', message='x')",
+        target_file="checks/policy.star",
+        test_file="../outside_test.star",
+    )
+    assert not ok and "relative repo path" in msg
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="valid_rule",
+        starlark_body="def valid_rule(ctx):\n    ctx.emit.finding(level='error', message='x')",
+        target_file="checks/policy.star",
+        test_file="checks/policy.star",
+    )
+    assert not ok and "_test.star" in msg
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="no_tracked_env",
+        starlark_body="def no_tracked_env(ctx):\n    ctx.emit.finding(level='error', message='x')",
+        target_file="checks/policy.star",
+    )
+    assert not ok and "already exists" in msg
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="new_rule_net",
+        starlark_body=(
+            "def new_rule_net(ctx):\n"
+            "    # allow_network: true\n"
+            "    ctx.emit.finding(level='error', message='x')"
+        ),
+        target_file="checks/policy.star",
+    )
+    assert not ok and "forbidden token" in msg
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="new_rule_wrong_def",
+        starlark_body="def other_fn(ctx):\n    ctx.emit.finding(level='error', message='x')",
+        target_file="checks/policy.star",
+    )
+    assert not ok and "must define" in msg
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="new_rule_no_emit",
+        starlark_body="def new_rule_no_emit(ctx):\n    pass",
+        target_file="checks/policy.star",
+    )
+    assert not ok and "ctx.emit.finding" in msg
+
+
+def test_inject_and_append_helpers_all_branches() -> None:
+    # Branch 1: list pattern without trailing comma
+    src_list_no_comma = (
+        "def a(ctx):\n    pass\n\n"
+        "def register_policy_checks():\n"
+        "    for impl in [\n"
+        "        a\n"
+        "    ]:\n"
+        "        shac.register_check(impl)\n"
+    )
+    injected1 = _inject_rule_into_policy_source(
+        src_list_no_comma,
+        "b_rule",
+        "def b_rule(ctx):\n    ctx.emit.finding(level='error', message='x')",
+    )
+    assert "a,\n        b_rule," in injected1
+
+    # Branch 2: register_*_checks without `for impl in [...]`
+    src_direct_reg = (
+        "def a(ctx):\n    pass\n\ndef register_custom_checks():\n    shac.register_check(a)\n"
+    )
+    injected2 = _inject_rule_into_policy_source(
+        src_direct_reg,
+        "b_rule",
+        "def b_rule(ctx):\n    ctx.emit.finding(level='error', message='x')",
+    )
+    assert "shac.register_check(b_rule)" in injected2
+
+    # Branch 3: bare shac.star without register_* function
+    src_bare = "shac.register_check(a)\n"
+    injected3 = _inject_rule_into_policy_source(
+        src_bare, "b_rule", "def b_rule(ctx):\n    ctx.emit.finding(level='error', message='x')"
+    )
+    assert "shac.register_check(b_rule)" in injected3
+
+    # Test source load variants: multiline, single-line, already-loaded, and absent load
+    t_multi_no_comma = 'load(\n    "//checks/policy.star",\n    "a"\n)\n'
+    out_m = _append_unit_test_to_test_source(
+        t_multi_no_comma,
+        target_file="checks/policy.star",
+        rule_name="b_rule",
+        positive_fixtures={"bad.py": "x"},
+        negative_fixtures={"ok.py": "y"},
+    )
+    assert '"a",\n    "b_rule",' in out_m
+
+    out_already_loaded = _append_unit_test_to_test_source(
+        out_m,
+        target_file="checks/policy.star",
+        rule_name="b_rule",
+        positive_fixtures={"bad.py": "x"},
+        negative_fixtures={"ok.py": "y"},
+    )
+    assert out_already_loaded.count('"b_rule"') == 1
+
+    t_single = 'load("//checks/policy.star", "a")\n'
+    out_s = _append_unit_test_to_test_source(
+        t_single,
+        target_file="checks/policy.star",
+        rule_name="b_rule",
+        positive_fixtures={"bad.py": "x"},
+        negative_fixtures={"ok.py": "y"},
+    )
+    assert 'load("//checks/policy.star", "a", "b_rule")' in out_s
+
+    t_none = "# empty test file\n"
+    out_n = _append_unit_test_to_test_source(
+        t_none,
+        target_file="checks/policy.star",
+        rule_name="b_rule",
+        positive_fixtures={"bad.py": "x"},
+        negative_fixtures={"ok.py": "y"},
+    )
+    assert 'load("//checks/policy.star", "b_rule")' in out_n
+
+    rendered = render_sandbox_test_star(
+        rule_name="b_rule",
+        positive_fixtures={"bad.py": "x"},
+        negative_fixtures={"ok.py": "y"},
+    )
+    assert "test_b_rule_flags_violations" in rendered
+
+
+def test_author_shac_rule_lifecycle_and_rollbacks(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+
+    rule_body = (
+        "def no_debug_print(ctx):\n"
+        "    for p in ctx.scm.all_files():\n"
+        '        if "DBG_PRINT" in str(ctx.io.read_file(p)):\n'
+        '            ctx.emit.finding(level = "error", filepath = p, message = "no debug")\n'
+    )
+
+    # 1. Missing fixtures
+    r_missing = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_debug_print",
+        docstring="Forbid DBG_PRINT.",
+        starlark_body=rule_body,
+        positive_fixtures={},
+        negative_fixtures={},
+        runner=lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+    assert not r_missing["ok"] and r_missing["stage"] == "validation"
+
+    # 2. Authority failure
+    r_auth = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_tracked_env",
+        docstring="Duplicate rule.",
+        starlark_body="def no_tracked_env(ctx):\n    ctx.emit.finding(level='error', message='x')",
+        positive_fixtures={".env": "x"},
+        negative_fixtures={"README.md": "y"},
+        runner=lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+    assert not r_auth["ok"] and r_auth["stage"] == "authority_guard"
+
+    # 3. Sandbox TDD failure (when shac.textproto is absent in repo)
+    (tmp_path / "shac.textproto").unlink()
+    r_sandbox_fail = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_debug_print",
+        docstring="Forbid DBG_PRINT.",
+        starlark_body=rule_body,
+        positive_fixtures={"a.py": "DBG_PRINT"},
+        negative_fixtures={"a.py": "clean"},
+        runner=lambda cmd, cwd: CommandResult(1, "", "sandbox assertion failed"),
+    )
+    assert not r_sandbox_fail["ok"] and r_sandbox_fail["stage"] == "sandbox_tdd"
+
+    # Restore shac.textproto
+    _seed_sample_repo(tmp_path)
+
+    # 4. Sandbox passes, but live repo `shac check --all` fails -> must rollback
+    def runner_live_fail(cmd: list[str], cwd: Path) -> CommandResult:
+        if cwd != tmp_path:
+            return CommandResult(0, "sandbox passed", "")
+        if "check" in cmd:
+            return CommandResult(1, "", "live violation found")
+        return CommandResult(0, "", "")
+
+    orig_policy = (tmp_path / "checks" / "policy.star").read_text(encoding="utf-8")
+    r_live_fail = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_debug_print",
+        docstring="Forbid DBG_PRINT.",
+        starlark_body=rule_body,
+        positive_fixtures={"a.py": "DBG_PRINT"},
+        negative_fixtures={"a.py": "clean"},
+        runner=runner_live_fail,
+    )
+    assert not r_live_fail["ok"] and r_live_fail["stage"] == "live_repo_gate"
+    assert (tmp_path / "checks" / "policy.star").read_text(encoding="utf-8") == orig_policy
+
+    # Test rollback when target_file and test_file did not previously exist
+    r_new_file_fail = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_debug_print",
+        docstring="Forbid DBG_PRINT.",
+        starlark_body=(
+            "def no_debug_print(ctx):\n"
+            '    """Already has doc."""\n'
+            '    ctx.emit.finding(level="error", message="x")\n'
+        ),
+        positive_fixtures={"a.py": "DBG_PRINT"},
+        negative_fixtures={"a.py": "clean"},
+        runner=runner_live_fail,
+        target_file="checks/brand_new.star",
+        test_file="checks/brand_new_test.star",
+    )
+    assert not r_new_file_fail["ok"]
+    assert not (tmp_path / "checks" / "brand_new.star").exists()
+    assert not (tmp_path / "checks" / "brand_new_test.star").exists()
+
+    # 5. Full success path (with body that has leading comment + normal header)
+    r_success = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_debug_print",
+        docstring="Forbid DBG_PRINT.",
+        starlark_body="# leading comment\n" + rule_body,
+        positive_fixtures={"a.py": "DBG_PRINT"},
+        negative_fixtures={"a.py": "clean"},
+        runner=lambda cmd, cwd: CommandResult(0, "ok", ""),
+    )
+    assert r_success["ok"] is True
+    assert "no_debug_print" in (tmp_path / "checks" / "policy.star").read_text(encoding="utf-8")
+    assert "test_no_debug_print" in (tmp_path / "checks" / "policy_test.star").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_verify_binary_store_purity(tmp_path: Path) -> None:
+    missing = tmp_path / "missing"
+    ok, msg = verify_binary_store_purity(missing)
+    assert not ok and "not found" in msg
+
+    impure_bin = tmp_path / "impure"
+    impure_bin.write_bytes(b'#!/bin/sh\nexec /usr/local/bin/python3 "$@"\n')
+    ok, msg = verify_binary_store_purity(impure_bin)
+    assert not ok and "Impure path" in msg
+
+    non_nix_bin = tmp_path / "non_nix"
+    non_nix_bin.write_bytes(b'#!/bin/sh\nexec /usr/bin/python3 "$@"\n')
+    ok, msg = verify_binary_store_purity(non_nix_bin)
+    assert not ok and "/nix/store/" in msg
+
+    pure_bin = tmp_path / "pure"
+    pure_bin.write_bytes(b"#!/nix/store/eeee-bash/bin/sh\nexec /nix/store/aaaa-app/bin/app\n")
+    ok, msg = verify_binary_store_purity(pure_bin)
+    assert ok and msg == "ok"
+
+
+def test_run_binary_cutover_all_stages_and_rollbacks(tmp_path: Path) -> None:
+    candidate_dir = tmp_path / "nix_store_candidate"
+    (candidate_dir / "bin").mkdir(parents=True)
+    cand_bin = candidate_dir / "bin" / "shac-mcp"
+    cand_bin.write_bytes(b"#!/nix/store/bash/bin/sh\necho ok\n")
+
+    profile_link = tmp_path / "profile"
+    prev_target = tmp_path / "prev_gen"
+    prev_target.mkdir()
+    profile_link.symlink_to(prev_target)
+
+    # 1. Stage 1 shac test fails
+    r1 = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        profile_path=profile_link,
+        runner=lambda cmd, cwd: CommandResult(1, "", "shac test err"),
+    )
+    assert not r1["ok"] and r1["failed_stage"] == "stage1_shac_test"
+
+    # 2. Stage 1 shac check fails
+    def run_s1_check_fail(cmd: list[str], cwd: Path) -> CommandResult:
+        if "check" in cmd:
+            return CommandResult(1, "", "shac check err")
+        return CommandResult(0, "", "")
+
+    r2 = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        profile_path=tmp_path / "nonexistent_profile",
+        runner=run_s1_check_fail,
+    )
+    assert not r2["ok"] and r2["failed_stage"] == "stage1_shac_check"
+
+    # 3. Stage 1 nix build fails
+    def run_s1_build_fail(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[:2] == ["nix", "build"]:
+            return CommandResult(1, "", "nix build err")
+        return CommandResult(0, "", "")
+
+    r3 = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        runner=run_s1_build_fail,
+    )
+    assert not r3["ok"] and r3["failed_stage"] == "stage1_nix_build"
+
+    # 4. Stage 2 store purity fails
+    def run_s2_impure(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[:2] == ["nix", "build"]:
+            return CommandResult(0, str(tmp_path / "missing_store"), "")
+        return CommandResult(0, "", "")
+
+    r4 = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        runner=run_s2_impure,
+    )
+    assert not r4["ok"] and r4["failed_stage"] == "stage2_store_purity"
+
+    # 5. Stage 2 binary smoke fails
+    def run_s2_smoke_fail(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[:2] == ["nix", "build"]:
+            return CommandResult(0, str(candidate_dir), "")
+        if cmd[0] == str(cand_bin):
+            return CommandResult(2, "", "flag error")
+        return CommandResult(0, "", "")
+
+    r5 = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        runner=run_s2_smoke_fail,
+    )
+    assert not r5["ok"] and r5["failed_stage"] == "stage2_binary_smoke"
+
+    # 6. Stage 3 profile upgrade fails
+    def run_s3_upgrade_fail(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[:2] == ["nix", "build"]:
+            return CommandResult(0, str(candidate_dir), "")
+        if cmd[:3] == ["nix", "profile", "upgrade"]:
+            return CommandResult(1, "", "profile lock error")
+        return CommandResult(0, "", "")
+
+    r6 = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        runner=run_s3_upgrade_fail,
+    )
+    assert not r6["ok"] and r6["failed_stage"] == "stage3_profile_cutover"
+
+    # 7. Stage 3 service restart fails -> automatic rollback
+    def run_s3_restart_fail(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[:2] == ["nix", "build"]:
+            return CommandResult(0, str(candidate_dir), "")
+        if "restart" in cmd:
+            return CommandResult(1, "", "unit not found")
+        return CommandResult(0, "", "")
+
+    r7 = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        systemd_unit="test.service",
+        runner=run_s3_restart_fail,
+    )
+    assert not r7["ok"] and r7["failed_stage"] == "stage3_service_restart" and r7["rolled_back"]
+
+    # 8. Stage 4 watchdog systemd is-active fails -> automatic rollback
+    def run_s4_systemd_fail(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[:2] == ["nix", "build"]:
+            return CommandResult(0, str(candidate_dir), "")
+        if "is-active" in cmd:
+            return CommandResult(3, "inactive", "")
+        return CommandResult(0, "", "")
+
+    r8 = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        systemd_unit="test.service",
+        user_service=False,
+        runner=run_s4_systemd_fail,
+    )
+    assert not r8["ok"] and r8["failed_stage"] == "stage4_watchdog_systemd" and r8["rolled_back"]
+
+    # 9. Stage 4 watchdog health_url fails (with and without systemd_unit) -> automatic rollback
+    def run_ok_commands(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[:2] == ["nix", "build"]:
+            return CommandResult(0, str(candidate_dir), "")
+        return CommandResult(0, "", "")
+
+    r9a = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        systemd_unit="test.service",
+        health_url="http://127.0.0.1:9999/healthz",
+        runner=run_ok_commands,
+        health_prober=lambda url: (False, 503, "unhealthy"),
+    )
+    assert not r9a["ok"] and r9a["failed_stage"] == "stage4_watchdog_health" and r9a["rolled_back"]
+
+    r9b = run_binary_cutover(
+        repo_root=tmp_path,
+        flake_ref=".#default",
+        binary_name="shac-mcp",
+        health_url="http://127.0.0.1:9999/healthz",
+        runner=run_ok_commands,
+        health_prober=lambda url: (False, 503, "unhealthy"),
+    )
+    assert not r9b["ok"] and r9b["failed_stage"] == "stage4_watchdog_health" and r9b["rolled_back"]
+
+    # 10. Full 5-stage green cutover + CLI entrypoint + receipt file
+    receipt_file = tmp_path / "out" / "cutover_receipt.json"
+    out_buf = io.StringIO()
+    exit_code = cutover_main(
+        [
+            "--repo-dir",
+            str(tmp_path),
+            "--flake-ref",
+            ".#default",
+            "--binary-name",
+            "shac-mcp",
+            "--systemd-unit",
+            "test.service",
+            "--health-url",
+            "http://127.0.0.1:9999/healthz",
+            "--receipt-out",
+            str(receipt_file),
+        ],
+        stdout=out_buf,
+        runner=run_ok_commands,
+        health_prober=lambda url: (True, 200, "ok"),
+    )
+    assert exit_code == 0
+    assert receipt_file.is_file()
+    saved_receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+    assert saved_receipt["ok"] is True
+    assert len(saved_receipt["receipt_sha256"]) == 64
+
+
+def test_mcp_server_dispatch_and_stdio_protocol(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+    candidate_dir = tmp_path / "nix_store_candidate"
+    (candidate_dir / "bin").mkdir(parents=True)
+    (candidate_dir / "bin" / "app").write_bytes(b"#!/nix/store/bash/bin/sh\necho ok\n")
+
+    def fake_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[:2] == ["nix", "build"]:
+            return CommandResult(0, str(candidate_dir), "")
+        return CommandResult(0, "- no_tracked_env (success in 1ms)\n", "")
+
+    # Notification without id returns None
+    assert (
+        handle_mcp_message({"jsonrpc": "2.0", "method": "notifications/initialized"}, fake_runner)
+        is None
+    )
+
+    # Initialize, ping, tools/list, unknown method
+    init_resp = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, fake_runner)
+    assert init_resp is not None and init_resp["result"]["serverInfo"]["name"] == "shac-mcp"
+
+    ping_resp = handle_mcp_message({"jsonrpc": "2.0", "id": 2, "method": "ping"}, fake_runner)
+    assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+    list_resp = handle_mcp_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, fake_runner)
+    assert list_resp is not None and len(list_resp["result"]["tools"]) == 4
+
+    list_resp_cutover = handle_mcp_message(
+        {"jsonrpc": "2.0", "id": 31, "method": "tools/list"}, fake_runner, enable_cutover=True
+    )
+    assert list_resp_cutover is not None and len(list_resp_cutover["result"]["tools"]) == 5
+
+    unknown_method = handle_mcp_message({"jsonrpc": "2.0", "id": 4, "method": "nope"}, fake_runner)
+    assert unknown_method is not None and unknown_method["error"]["code"] == -32601
+
+    # Dispatch all 5 tools + unknown tool
+    err, d_list = dispatch_tool_call("shac_list_rules", {"repo_dir": str(tmp_path)}, fake_runner)
+    assert not err and d_list["rule_count"] == 2
+
+    err, d_check = dispatch_tool_call("shac_check", {"repo_dir": str(tmp_path)}, fake_runner)
+    assert not err and d_check["ok"] is True
+
+    err, d_check_all = dispatch_tool_call(
+        "shac_check", {"repo_dir": str(tmp_path), "all_files": True}, fake_runner
+    )
+    assert not err and d_check_all["ok"] is True
+
+    err, d_fix = dispatch_tool_call("shac_fix", {"repo_dir": str(tmp_path)}, fake_runner)
+    assert not err and d_fix["ok"] is True
+
+    err, d_author = dispatch_tool_call(
+        "shac_author_rule",
+        {
+            "repo_dir": str(tmp_path),
+            "rule_name": "no_todo_hack",
+            "docstring": "Forbid TODO_HACK.",
+            "starlark_body": (
+                "def no_todo_hack(ctx):\n"
+                "    for p in ctx.scm.all_files():\n"
+                '        if "TODO_HACK" in str(ctx.io.read_file(p)):\n'
+                '            ctx.emit.finding(level = "error", filepath = p, message = "hack")\n'
+            ),
+            "positive_fixtures": {"a.py": "TODO_HACK"},
+            "negative_fixtures": {"a.py": "clean"},
+        },
+        fake_runner,
+    )
+    assert not err and d_author["ok"] is True
+
+    receipt_out = tmp_path / "mcp_receipt.json"
+    err_disabled, d_disabled = dispatch_tool_call(
+        "shac_binary_cutover",
+        {"repo_dir": str(tmp_path), "flake_ref": ".#app", "binary_name": "app"},
+        fake_runner,
+    )
+    assert err_disabled and "--enable-cutover" in d_disabled["error"]
+
+    err, d_cutover = dispatch_tool_call(
+        "shac_binary_cutover",
+        {
+            "repo_dir": str(tmp_path),
+            "flake_ref": ".#app",
+            "binary_name": "app",
+            "receipt_out": str(receipt_out),
+        },
+        fake_runner,
+        enable_cutover=True,
+    )
+    assert not err and d_cutover["ok"] is True and receipt_out.is_file()
+
+    err, d_unknown = dispatch_tool_call("unknown_tool", {}, fake_runner)
+    assert err and "Unknown shac-mcp tool" in d_unknown["error"]
+
+    # End-to-end stdio stream test via server_main (blank lines, parse error, tools/call)
+    requests = "\n".join(
+        [
+            "",
+            "not-valid-json",
+            "[1, 2, 3]",
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "shac_list_rules",
+                        "arguments": {"repo_dir": str(tmp_path)},
+                    },
+                }
+            ),
+        ]
+    )
+    stdin_buf = io.StringIO(requests + "\n")
+    stdout_buf = io.StringIO()
+    rc = server_main(
+        ["--shac-bin", "shac"],
+        stdin=stdin_buf,
+        stdout=stdout_buf,
+        runner=fake_runner,
+    )
+    assert rc == 0
+    lines = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 3
+    assert lines[0]["error"]["code"] == -32700
+    assert lines[1]["error"]["code"] == -32600
+    assert lines[2]["id"] == 10 and lines[2]["result"]["isError"] is False
+
+    # Also verify serve_stdio directly with empty stream
+    assert serve_stdio(io.StringIO(""), io.StringIO(), fake_runner) == 0
+
+
+def test_adversarial_authority_guard_bypasses_blocked(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+    valid_body = (
+        "def safe_rule(ctx):\n"
+        '    ctx.emit.finding(level = "error", filepath = "a.py", message = "x")\n'
+    )
+
+    # 1. target_file outside checks/ (other than shac.star) or targeting _test.star
+    for bad_target in ("arbitrary/evil.star", "checks/policy_test.star", "checks/sub/nested.star"):
+        ok, msg = validate_monotonic_authority(
+            repo_root=tmp_path,
+            rule_name="safe_rule",
+            starlark_body=valid_body,
+            target_file=bad_target,
+        )
+        assert not ok, f"Expected rejection for target_file={bad_target!r}, got ok ({msg})"
+
+    # 2. target_file or test_file Starlark quote/newline injection
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=valid_body,
+        target_file='checks/a", "x")\n#.star',
+    )
+    assert not ok
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=valid_body,
+        target_file="checks/policy.star",
+        test_file="root_test.star",
+    )
+    assert not ok
+
+    # 3. Symlink escaping repo_root AND intra-repo symlink pointing to shac.textproto
+    outside = tmp_path.parent / "outside_escape_dir"
+    outside.mkdir(exist_ok=True)
+    outside_star = outside / "evil.star"
+    outside_star.write_text("", encoding="utf-8")
+    (tmp_path / "checks" / "escape_link.star").symlink_to(outside_star)
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=valid_body,
+        target_file="checks/escape_link.star",
+    )
+    assert not ok and "symlink" in msg.lower() or "escapes" in msg.lower()
+
+    (tmp_path / "checks" / "textproto_link.star").symlink_to(tmp_path / "shac.textproto")
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=valid_body,
+        target_file="checks/textproto_link.star",
+    )
+    assert not ok
+
+    # 4. Shadowing/redefining an existing rule or register_* function inside starlark_body
+    shadow_existing = (
+        "def safe_rule(ctx):\n"
+        '    ctx.emit.finding(level = "error", message = "x")\n\n'
+        "def no_tracked_env(ctx):\n"
+        "    pass\n"
+    )
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=shadow_existing,
+        target_file="checks/policy.star",
+    )
+    assert not ok and "existing" in msg.lower()
+
+    shadow_register = (
+        "def safe_rule(ctx):\n"
+        '    ctx.emit.finding(level = "error", message = "x")\n\n'
+        "def register_policy_checks():\n"
+        "    pass\n"
+    )
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=shadow_register,
+        target_file="checks/policy.star",
+    )
+    assert not ok and "register_" in msg
+
+    # 5. Top-level non-function injection (load / assignment / call) or syntax error
+    top_level_inject = (
+        'load("//checks/policy.star", "no_tracked_env")\n'
+        "def safe_rule(ctx):\n"
+        '    ctx.emit.finding(level = "error", message = "x")\n'
+    )
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=top_level_inject,
+        target_file="checks/policy.star",
+    )
+    assert not ok and "function definitions" in msg.lower()
+
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body="def safe_rule(ctx):\n    if (:\n",
+        target_file="checks/policy.star",
+    )
+    assert not ok and "syntax" in msg.lower()
+
+    # 6. Comment-spoofed ctx.emit.finding and whitespace-padded allow_network: true
+    comment_spoof = "def safe_rule(ctx):\n    # ctx.emit.finding(level='error')\n    pass\n"
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=comment_spoof,
+        target_file="checks/policy.star",
+    )
+    assert not ok and "ctx.emit.finding" in msg
+
+    ws_network = (
+        "def safe_rule(ctx):\n"
+        "    # allow_network  :  true\n"
+        '    ctx.emit.finding(level = "error", message = "x")\n'
+    )
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=ws_network,
+        target_file="checks/policy.star",
+    )
+    assert not ok and "forbidden" in msg.lower()
+
+    # 7. Duplicate def inside starlark_body and wrong parameter signature
+    dup_def = (
+        "def safe_rule(ctx):\n"
+        '    ctx.emit.finding(level = "error", message = "x")\n'
+        "def safe_rule(ctx):\n"
+        "    pass\n"
+    )
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=dup_def,
+        target_file="checks/policy.star",
+    )
+    assert not ok and "duplicate" in msg.lower()
+
+    bad_sig = 'def safe_rule(ctx, extra):\n    ctx.emit.finding(level = "error", message = "x")\n'
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="safe_rule",
+        starlark_body=bad_sig,
+        target_file="checks/policy.star",
+    )
+    assert not ok and "def safe_rule(ctx):" in msg
+
+    # 8. Docstring triple-quote & trailing-backslash injection neutralized
+    res_doc = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="safe_doc_rule",
+        docstring='Breaks """\nshac.register_check(evil)\n""" cleanly\\',
+        starlark_body=(
+            'def safe_doc_rule(ctx):\n    ctx.emit.finding(level = "error", message = "x")\n'
+        ),
+        positive_fixtures={"a.py": "bad"},
+        negative_fixtures={"a.py": "good"},
+        runner=lambda cmd, cwd: CommandResult(0, "ok", ""),
+    )
+    assert res_doc["ok"] is True
+    policy_text = (tmp_path / "checks" / "policy.star").read_text(encoding="utf-8")
+    assert "\"\"\"Breaks ''' shac.register_check(evil) ''' cleanly\"\"\"" in policy_text
+
+    # 9. Rollback preserves an existing 0-byte file instead of deleting it
+    empty_target = tmp_path / "checks" / "empty_existing.star"
+    empty_test = tmp_path / "checks" / "empty_existing_test.star"
+    empty_target.write_text("", encoding="utf-8")
+    empty_test.write_text("", encoding="utf-8")
+
+    def fail_live(cmd: list[str], cwd: Path) -> CommandResult:
+        if cwd != tmp_path:
+            return CommandResult(0, "ok", "")
+        if "check" in cmd:
+            return CommandResult(1, "", "live check failed")
+        return CommandResult(0, "", "")
+
+    res_empty_rb = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="empty_rb_rule",
+        docstring="Check empty rollback.",
+        starlark_body=(
+            'def empty_rb_rule(ctx):\n    ctx.emit.finding(level = "error", message = "x")\n'
+        ),
+        positive_fixtures={"a.py": "bad"},
+        negative_fixtures={"a.py": "good"},
+        runner=fail_live,
+        target_file="checks/empty_existing.star",
+        test_file="checks/empty_existing_test.star",
+    )
+    assert not res_empty_rb["ok"]
+    assert empty_target.is_file() and empty_target.read_text(encoding="utf-8") == ""
+    assert empty_test.is_file() and empty_test.read_text(encoding="utf-8") == ""
+
+
+def test_adversarial_server_and_cutover_hardening(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+
+    # 1. default_command_runner handles missing executable gracefully (no FileNotFoundError crash)
+    missing_res = default_command_runner(["__shac_mcp_missing_binary_xyz__"], tmp_path)
+    assert missing_res.returncode == 127
+    assert "not found" in missing_res.stderr.lower()
+
+    # 2. run_shac_check and run_shac_fix surface stderr on missing binary / failure
+    check_err = run_shac_check(
+        tmp_path,
+        lambda cmd, cwd: CommandResult(127, "", "Executable not found: 'shac'"),
+        shac_bin="shac",
+    )
+    assert check_err["ok"] is False
+    assert "Executable not found" in check_err["stderr"]
+
+    fix_err = run_shac_fix(
+        tmp_path,
+        lambda cmd, cwd: CommandResult(127, "", "Executable not found: 'shac'"),
+        shac_bin="shac",
+    )
+    assert fix_err["ok"] is False
+    assert "Executable not found" in fix_err["stderr"]
+
+    # 3. Malformed JSON-RPC params / arguments / watchdog_probes do not crash the server
+    def noop_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        return CommandResult(0, "", "")
+
+    init_resp = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, noop_runner)
+    assert init_resp is not None
+    assert init_resp["result"]["serverInfo"] == {"name": "shac-mcp", "version": __version__}
+
+    bad_params = handle_mcp_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": ["not-an-object"]},
+        noop_runner,
+    )
+    assert bad_params is not None and bad_params["error"]["code"] == -32602
+
+    missing_params = handle_mcp_message(
+        {"jsonrpc": "2.0", "id": 21, "method": "tools/call"},
+        noop_runner,
+    )
+    assert missing_params is not None and missing_params["result"]["isError"] is True
+
+    bad_args = handle_mcp_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "shac_list_rules", "arguments": ["not-an-object"]},
+        },
+        noop_runner,
+    )
+    assert bad_args is not None and bad_args["error"]["code"] == -32602
+
+    missing_args = handle_mcp_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {"name": "shac_list_rules"},
+        },
+        noop_runner,
+    )
+    assert missing_args is not None and missing_args["result"]["isError"] is False
+
+    for bad_probes in ("not-an-int", True, None):
+        err, payload = dispatch_tool_call(
+            "shac_binary_cutover",
+            {
+                "repo_dir": str(tmp_path),
+                "flake_ref": ".#app",
+                "binary_name": "app",
+                "watchdog_probes": bad_probes,
+            },
+            noop_runner,
+            enable_cutover=True,
+        )
+        assert err and "watchdog_probes" in payload["error"]
+
+    # 4. Cutover input validation & health_url scheme enforcement
+    ok, msg = validate_health_url("https://127.0.0.1:8080/healthz")
+    assert ok and msg == "ok"
+    for bad_url in ("file:///etc/passwd", "ftp://example.com/health", "http://", "not-a-url"):
+        ok, msg = validate_health_url(bad_url)
+        assert not ok and "http" in msg.lower()
+
+    called = False
+
+    def fail_if_called(cmd: list[str], cwd: Path) -> CommandResult:
+        nonlocal called
+        called = True
+        return CommandResult(0, "", "")
+
+    invalid_cases: tuple[tuple[str, str, str, str], ...] = (
+        ("", "app", "", ""),
+        ("--impure", "app", "", ""),
+        (".#app", "../sh", "", ""),
+        (".#app", "a/b", "", ""),
+        (".#app", "-flag", "", ""),
+        (".#app", "app", "--all", ""),
+        (".#app", "app", "bad unit.service", ""),
+        (".#app", "app", "", "file:///etc/passwd"),
+    )
+    for flake_ref, binary_name, systemd_unit, health_url in invalid_cases:
+        res = run_binary_cutover(
+            repo_root=tmp_path,
+            flake_ref=flake_ref,
+            binary_name=binary_name,
+            systemd_unit=systemd_unit,
+            health_url=health_url,
+            runner=fail_if_called,
+        )
+        assert not res["ok"] and res["failed_stage"] == "validation" and not called

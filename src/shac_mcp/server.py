@@ -1,0 +1,631 @@
+"""
+Native Shac MCP (Model Context Protocol) Stdio Server (`shac-mcp`).
+
+Exposes 5 tools over JSON-RPC 2.0 newline-delimited stdio (`2024-11-05`):
+1. `shac_list_rules`: Parse `shac.star` and `checks/*.star` to inventory all registered
+   checks, docstrings, source files, and unit-test parity in `checks/*_test.star`.
+2. `shac_check`: Run `shac check` and `shac test`, parsing per-check status, durations,
+   and finding diagnostics into structured JSON.
+3. `shac_fix`: Run `shac fmt` and `shac fix` and return git diff / status changes.
+4. `shac_author_rule`: Self-author a new Starlark policy rule gated by the Monotonic
+   Authority Invariant and ephemeral sandbox TDD verification (`testing.run`).
+5. `shac_binary_cutover`: Execute the 5-stage transactional Nix binary cutover harness
+   with shadow contract probing, watchdog verification, and automatic rollback.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, TextIO
+
+from shac_mcp import __version__
+from shac_mcp.author import (
+    CommandRunner,
+    author_shac_rule,
+    resolve_shac_bin,
+)
+from shac_mcp.cutover import (
+    HealthProber,
+    default_command_runner,
+    run_binary_cutover,
+)
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+_FUNC_WITH_DOC_RE = re.compile(
+    r'^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*ctx\b[^)]*\)\s*:[ \t]*(?:\n[ \t]+"""([^"]*)""")?',
+    re.MULTILINE,
+)
+_TEST_FN_RE = re.compile(r"^\s*def\s+(test_[A-Za-z0-9_]+)\s*\(", re.MULTILINE)
+_CHECK_STATUS_LINE_RE = re.compile(
+    r"^-\s+([A-Za-z0-9_./:-]+)\s+\((passed|success|failed|error)(?:\s+in\s+([^)]+))?\)"
+)
+_FINDING_HEADER_RE = re.compile(
+    r"^\[([A-Za-z0-9_.-]+)/(error|warning|notice)\]\s+([^:\s]+)(?::(\d+))?(?::(\d+))?:\s*(.*)$"
+)
+
+TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "shac_list_rules",
+        "description": (
+            "List all Starlark policy and tool checks defined in shac.star and checks/*.star, "
+            "including docstrings, source files, and unit-test coverage in checks/*_test.star."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_dir": {
+                    "type": "string",
+                    "description": "Path to repository root containing shac.star (default: '.').",
+                },
+            },
+        },
+    },
+    {
+        "name": "shac_check",
+        "description": (
+            "Execute `shac check` (and optionally `shac test`) and return structured check "
+            "results, timings, and finding diagnostics."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_dir": {
+                    "type": "string",
+                    "description": "Path to repository root containing shac.star (default: '.').",
+                },
+                "all_files": {
+                    "type": "boolean",
+                    "description": (
+                        "Pass --all to check every tracked file (default: false — checks "
+                        "affected files only for fast edit-loop feedback)."
+                    ),
+                },
+                "run_tests": {
+                    "type": "boolean",
+                    "description": "Also run `shac test` on checks/*_test.star (default: true).",
+                },
+            },
+        },
+    },
+    {
+        "name": "shac_fix",
+        "description": "Run `shac fmt` and `shac fix` on the repository and return git diff.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_dir": {
+                    "type": "string",
+                    "description": "Path to repository root containing shac.star (default: '.').",
+                },
+            },
+        },
+    },
+    {
+        "name": "shac_author_rule",
+        "description": (
+            "Author and register a new Starlark policy check in checks/policy.star with "
+            "Monotonic Authority protection and mandatory ephemeral sandbox TDD verification "
+            "against positive_fixtures (must fail) and negative_fixtures (must pass)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_dir": {"type": "string"},
+                "rule_name": {
+                    "type": "string",
+                    "description": "Snake_case function name for the new check.",
+                },
+                "docstring": {
+                    "type": "string",
+                    "description": "One-line explanation of the incident this rule prevents.",
+                },
+                "starlark_body": {
+                    "type": "string",
+                    "description": (
+                        "Complete Starlark function `def <rule_name>(ctx): ...` "
+                        "calling `ctx.emit.finding(...)`."
+                    ),
+                },
+                "positive_fixtures": {
+                    "type": "object",
+                    "description": "Map of filepath -> content that MUST trigger >=1 finding.",
+                },
+                "negative_fixtures": {
+                    "type": "object",
+                    "description": "Map of filepath -> content that MUST produce 0 findings.",
+                },
+                "target_file": {
+                    "type": "string",
+                    "description": "Target .star file relative to repo_dir.",
+                },
+                "test_file": {
+                    "type": "string",
+                    "description": "Target _test.star file relative to repo_dir.",
+                },
+            },
+            "required": [
+                "rule_name",
+                "docstring",
+                "starlark_body",
+                "positive_fixtures",
+                "negative_fixtures",
+            ],
+        },
+    },
+    {
+        "name": "shac_binary_cutover",
+        "description": (
+            "Run the 5-stage Shac-gated transactional Nix binary cutover harness "
+            "(nix build --no-link -> shadow binary contract probe -> atomic Nix profile flip "
+            "-> post-cutover watchdog with automatic rollback -> SHA-256 cutover_receipt.json)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_dir": {"type": "string"},
+                "flake_ref": {
+                    "type": "string",
+                    "description": "Nix flake output ref to build and cut over.",
+                },
+                "binary_name": {
+                    "type": "string",
+                    "description": "Executable name under $CANDIDATE/bin/ to verify.",
+                },
+                "systemd_unit": {
+                    "type": "string",
+                    "description": "Optional systemd unit to restart and monitor.",
+                },
+                "user_service": {
+                    "type": "boolean",
+                    "description": "Whether systemd_unit is a --user service (default: true).",
+                },
+                "health_url": {
+                    "type": "string",
+                    "description": "Optional HTTP health endpoint for Stage 4 watchdog.",
+                },
+                "smoke_arg": {
+                    "type": "string",
+                    "description": "CLI flag for Stage 2 binary probe (default: '--help').",
+                },
+                "watchdog_probes": {
+                    "type": "integer",
+                    "description": "Number of post-cutover watchdog health probes (default: 2).",
+                },
+                "receipt_out": {
+                    "type": "string",
+                    "description": "Optional file path to persist the JSON cutover receipt.",
+                },
+            },
+            "required": ["flake_ref", "binary_name"],
+        },
+    },
+)
+
+
+def list_shac_rules(repo_root: Path) -> dict[str, Any]:
+    """Inventory all Starlark check functions and their test coverage across `repo_root`."""
+    star_files: list[Path] = []
+    test_files: list[Path] = []
+    root_star = repo_root / "shac.star"
+    if root_star.is_file():
+        star_files.append(root_star)
+    checks_dir = repo_root / "checks"
+    if checks_dir.is_dir():
+        for p in sorted(checks_dir.glob("*.star")):
+            if p.name.endswith("_test.star"):
+                test_files.append(p)
+            else:
+                star_files.append(p)
+
+    all_tests: set[str] = set()
+    for tf in test_files:
+        text = tf.read_text(encoding="utf-8")
+        for m in _TEST_FN_RE.finditer(text):
+            all_tests.add(m.group(1))
+
+    rules: list[dict[str, Any]] = []
+    for sf in star_files:
+        rel_path = str(sf.relative_to(repo_root))
+        text = sf.read_text(encoding="utf-8")
+        for m in _FUNC_WITH_DOC_RE.finditer(text):
+            fn_name = m.group(1)
+            raw_doc = (m.group(2) or "").strip()
+            clean_name = fn_name.lstrip("_")
+            matched_tests = sorted(t for t in all_tests if clean_name in t or fn_name in t)
+            rules.append(
+                {
+                    "name": fn_name,
+                    "file": rel_path,
+                    "docstring": " ".join(raw_doc.split()),
+                    "has_unit_test": len(matched_tests) > 0,
+                    "unit_tests": matched_tests,
+                }
+            )
+
+    tested_count = sum(1 for r in rules if r["has_unit_test"])
+    return {
+        "repo_dir": str(repo_root),
+        "rule_count": len(rules),
+        "tested_rule_count": tested_count,
+        "rules": rules,
+    }
+
+
+def parse_shac_output(raw_output: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse `shac check` / `shac test` output into `(check_summaries, findings)`."""
+    checks: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    for raw_line in raw_output.splitlines():
+        line = raw_line.strip()
+        m_status = _CHECK_STATUS_LINE_RE.match(line)
+        if m_status:
+            checks.append(
+                {
+                    "name": m_status.group(1),
+                    "status": m_status.group(2),
+                    "duration": m_status.group(3) or "",
+                }
+            )
+            continue
+        m_find = _FINDING_HEADER_RE.match(line)
+        if m_find:
+            findings.append(
+                {
+                    "check": m_find.group(1),
+                    "level": m_find.group(2),
+                    "filepath": m_find.group(3),
+                    "line": int(m_find.group(4)) if m_find.group(4) else 0,
+                    "col": int(m_find.group(5)) if m_find.group(5) else 0,
+                    "message": m_find.group(6).strip(),
+                }
+            )
+    return checks, findings
+
+
+def run_shac_check(
+    repo_root: Path,
+    runner: CommandRunner,
+    *,
+    all_files: bool = False,
+    run_tests: bool = True,
+    shac_bin: str | None = None,
+) -> dict[str, Any]:
+    """Run `shac check` (and optionally `shac test`) and return structured diagnostics."""
+    active_shac = shac_bin or resolve_shac_bin()
+    check_cmd = [active_shac, "check"]
+    if all_files:
+        check_cmd.append("--all")
+    check_res = runner(check_cmd, repo_root)
+    combined_check = f"{check_res.stdout}\n{check_res.stderr}"
+    checks, findings = parse_shac_output(combined_check)
+
+    tests_ok = True
+    test_summaries: list[dict[str, Any]] = []
+    stderr_parts: list[str] = []
+    if check_res.stderr.strip():
+        stderr_parts.append(check_res.stderr.strip())
+    if run_tests:
+        test_res = runner([active_shac, "test"], repo_root)
+        tests_ok = test_res.returncode == 0
+        test_summaries, _ = parse_shac_output(f"{test_res.stdout}\n{test_res.stderr}")
+        if test_res.stderr.strip():
+            stderr_parts.append(test_res.stderr.strip())
+
+    ok = (check_res.returncode == 0) and tests_ok
+    return {
+        "ok": ok,
+        "check_returncode": check_res.returncode,
+        "tests_passed": tests_ok,
+        "checks": checks,
+        "findings": findings,
+        "tests": test_summaries,
+        "stderr": "\n".join(stderr_parts),
+    }
+
+
+def run_shac_fix(
+    repo_root: Path,
+    runner: CommandRunner,
+    *,
+    shac_bin: str | None = None,
+) -> dict[str, Any]:
+    """Run `shac fmt` and `shac fix` and capture the resulting `git diff`."""
+    active_shac = shac_bin or resolve_shac_bin()
+    fmt_res = runner([active_shac, "fmt"], repo_root)
+    fix_res = runner([active_shac, "fix"], repo_root)
+    diff_res = runner(["git", "diff", "--stat"], repo_root)
+    stderr_parts = [s.strip() for s in (fmt_res.stderr, fix_res.stderr) if s.strip()]
+    return {
+        "ok": fmt_res.returncode == 0 and fix_res.returncode == 0,
+        "fmt_returncode": fmt_res.returncode,
+        "fix_returncode": fix_res.returncode,
+        "git_diff_stat": diff_res.stdout.strip(),
+        "stderr": "\n".join(stderr_parts),
+    }
+
+
+def list_tool_definitions(*, enable_cutover: bool = False) -> list[dict[str, Any]]:
+    """Return advertised MCP tool definitions (`shac_binary_cutover` is opt-in)."""
+    if enable_cutover:
+        return list(TOOL_DEFINITIONS)
+    return [t for t in TOOL_DEFINITIONS if t["name"] != "shac_binary_cutover"]
+
+
+def dispatch_tool_call(
+    name: str,
+    arguments: dict[str, Any],
+    runner: CommandRunner,
+    *,
+    shac_bin: str | None = None,
+    health_prober: HealthProber | None = None,
+    enable_cutover: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Dispatch one `shac-mcp` tool call and return `(is_error, payload)`."""
+    repo_root = Path(str(arguments.get("repo_dir") or ".")).resolve()
+
+    if name == "shac_list_rules":
+        return False, list_shac_rules(repo_root)
+
+    if name == "shac_check":
+        all_files = bool(arguments.get("all_files", False))
+        run_tests = bool(arguments.get("run_tests", True))
+        res = run_shac_check(
+            repo_root,
+            runner,
+            all_files=all_files,
+            run_tests=run_tests,
+            shac_bin=shac_bin,
+        )
+        return not bool(res["ok"]), res
+
+    if name == "shac_fix":
+        res = run_shac_fix(repo_root, runner, shac_bin=shac_bin)
+        return not bool(res["ok"]), res
+
+    if name == "shac_author_rule":
+        raw_pos = arguments.get("positive_fixtures")
+        raw_neg = arguments.get("negative_fixtures")
+        pos_map: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_pos.items()} if isinstance(raw_pos, dict) else {}
+        )
+        neg_map: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_neg.items()} if isinstance(raw_neg, dict) else {}
+        )
+        res = author_shac_rule(
+            repo_root=repo_root,
+            rule_name=str(arguments.get("rule_name") or ""),
+            docstring=str(arguments.get("docstring") or ""),
+            starlark_body=str(arguments.get("starlark_body") or ""),
+            positive_fixtures=pos_map,
+            negative_fixtures=neg_map,
+            runner=runner,
+            target_file=str(arguments.get("target_file") or "checks/policy.star"),
+            test_file=str(arguments.get("test_file") or "checks/policy_test.star"),
+            shac_bin=shac_bin,
+        )
+        return not bool(res["ok"]), res
+
+    if name == "shac_binary_cutover":
+        if not enable_cutover:
+            return True, {
+                "error": (
+                    "shac_binary_cutover is disabled by default. "
+                    "Start shac-mcp with --enable-cutover or SHAC_MCP_ENABLE_CUTOVER=1."
+                )
+            }
+        raw_probes = arguments.get("watchdog_probes", 2)
+        if isinstance(raw_probes, bool) or not isinstance(raw_probes, int):
+            return True, {"error": "Invalid watchdog_probes: expected integer."}
+        receipt_arg = str(arguments.get("receipt_out") or "").strip()
+        receipt_path = Path(receipt_arg) if receipt_arg else None
+        res = run_binary_cutover(
+            repo_root=repo_root,
+            flake_ref=str(arguments.get("flake_ref") or ""),
+            binary_name=str(arguments.get("binary_name") or ""),
+            runner=runner,
+            systemd_unit=str(arguments.get("systemd_unit") or ""),
+            user_service=bool(arguments.get("user_service", True)),
+            health_url=str(arguments.get("health_url") or ""),
+            smoke_arg=str(arguments.get("smoke_arg") or "--help"),
+            watchdog_probes=raw_probes,
+            shac_bin=shac_bin,
+            health_prober=health_prober,
+            receipt_out=receipt_path,
+        )
+        return not bool(res["ok"]), res
+
+    return True, {"error": f"Unknown shac-mcp tool: {name}"}
+
+
+def handle_mcp_message(
+    msg: dict[str, Any],
+    runner: CommandRunner,
+    *,
+    shac_bin: str | None = None,
+    health_prober: HealthProber | None = None,
+    enable_cutover: bool = False,
+) -> dict[str, Any] | None:
+    """Handle one JSON-RPC 2.0 MCP message; returns None for notifications without an `id`."""
+    method = msg.get("method")
+    msg_id = msg.get("id")
+
+    if msg_id is None:
+        return None
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "shac-mcp", "version": __version__},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+    if method == "tools/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"tools": list_tool_definitions(enable_cutover=enable_cutover)},
+        }
+
+    if method == "tools/call":
+        raw_params = msg.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: expected object"},
+            }
+        tool_name = str(params.get("name") or "")
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            args = dict(raw_args)
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32602,
+                    "message": "Invalid params: arguments must be an object",
+                },
+            }
+        is_error, data = dispatch_tool_call(
+            tool_name,
+            args,
+            runner,
+            shac_bin=shac_bin,
+            health_prober=health_prober,
+            enable_cutover=enable_cutover,
+        )
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                "isError": is_error,
+            },
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def serve_stdio(
+    stdin: TextIO,
+    stdout: TextIO,
+    runner: CommandRunner,
+    *,
+    shac_bin: str | None = None,
+    health_prober: HealthProber | None = None,
+    enable_cutover: bool = False,
+) -> int:
+    """Read newline-delimited JSON-RPC 2.0 MCP messages from `stdin` and write responses."""
+    for raw_line in stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            stdout.write(json.dumps(err_resp) + "\n")
+            stdout.flush()
+            continue
+        if not isinstance(msg, dict):
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            }
+            stdout.write(json.dumps(err_resp) + "\n")
+            stdout.flush()
+            continue
+        resp = handle_mcp_message(
+            msg,
+            runner,
+            shac_bin=shac_bin,
+            health_prober=health_prober,
+            enable_cutover=enable_cutover,
+        )
+        if resp is not None:
+            stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            stdout.flush()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="shac-mcp",
+        description=(
+            "Stdio MCP server exposing Shac inspection, "
+            "self-authoring policy ratchet, and optional Nix binary cutover."
+        ),
+    )
+    parser.add_argument(
+        "--shac-bin",
+        default="",
+        help="Explicit path to shac executable (defaults to $SHAC_BIN or 'shac').",
+    )
+    parser.add_argument(
+        "--enable-cutover",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in to expose the shac_binary_cutover Nix/systemd tool "
+            "(also enabled via SHAC_MCP_ENABLE_CUTOVER=1)."
+        ),
+    )
+    return parser
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    runner: CommandRunner | None = None,
+    health_prober: HealthProber | None = None,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    active_shac = args.shac_bin.strip() or resolve_shac_bin()
+    active_runner = runner or default_command_runner
+    enable_cutover = bool(args.enable_cutover) or (
+        os.environ.get("SHAC_MCP_ENABLE_CUTOVER", "").strip().lower() in {"1", "true", "yes"}
+    )
+    return serve_stdio(
+        stdin or sys.stdin,
+        stdout or sys.stdout,
+        active_runner,
+        shac_bin=active_shac,
+        health_prober=health_prober,
+        enable_cutover=enable_cutover,
+    )
+
+
+if __name__ == "__main__":  # pragma: no cover - script entrypoint
+    raise SystemExit(main())
