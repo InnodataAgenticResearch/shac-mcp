@@ -29,33 +29,16 @@ jobs:
           GITHUB_REPO_VAL: ${{ github.repository }}
           GITHUB_RUN_ID_VAL: ${{ github.run_id }}
         run: |
-          nix build .#shac-mcp.dist --out-link result-dist
+          DIST_OUT="$(nix build .#shac-mcp.dist --no-link --print-out-paths)"
           mkdir -p dist
-          cp result-dist/*.whl dist/
+          cp "${DIST_OUT}"/*.whl dist/
+          chmod u+w dist/*.whl
+          python3 -c 'import json,os; repo=os.environ["GITHUB_REPO_VAL"]; sha=os.environ["GITHUB_SHA_VAL"]; run_id=os.environ["GITHUB_RUN_ID_VAL"]; json.dump({"builder":{"id":f"https://github.com/{repo}/actions/runs/{run_id}"},"buildType":"https://slsa.dev/nix-flake/v1","invocation":{"configSource":{"uri":f"git+https://github.com/{repo}","digest":{"sha1":sha}}},"materials":[{"uri":f"git+https://github.com/{repo}","digest":{"sha1":sha}}]}, open("predicate.json","w"))'
           for f in dist/*.whl; do
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
-            SHA256=$(sha256sum "$f" | awk '{print $1}')
-            cat > predicate.json <<EOF
-          {
-            "builder": { "id": "https://github.com/${GITHUB_REPO_VAL}/actions/runs/${GITHUB_RUN_ID_VAL}" },
-            "buildType": "https://slsa.dev/nix-flake/v1",
-            "invocation": {
-              "configSource": {
-                "uri": "git+https://github.com/${GITHUB_REPO_VAL}",
-                "digest": { "sha1": "${GITHUB_SHA_VAL}" }
-              }
-            },
-            "materials": [
-              {
-                "uri": "git+https://github.com/${GITHUB_REPO_VAL}",
-                "digest": { "sha1": "${GITHUB_SHA_VAL}" }
-              }
-            ]
-          }
-          EOF
             cosign attest-blob --yes --predicate predicate.json --type slsaprovenance --bundle "${f}.intoto.jsonl" "$f"
-            rm -f predicate.json
           done
+          rm -f predicate.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle
