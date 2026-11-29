@@ -24,11 +24,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install dev tools
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install ruff mypy pytest pytest-cov pytest-randomly
-          python -m pip install --no-deps -e .
+      - name: Install SHA256-pinned dev tools
+        run: python -m pip install --require-hashes -r .github/requirements-ci.txt
       - name: Format, lint, type-check, and 2x randomized 100%-coverage tests
         run: |
           ruff format --check src tests
@@ -38,11 +35,11 @@ jobs:
           pytest
       - name: Non-Nix wheel build & stdio MCP smoke test
         run: |
-          python -m pip wheel --no-deps --wheel-dir dist .
-          printf '%s\n%s\n' \
+          python -c 'import os, setuptools.build_meta as b; os.makedirs("dist", exist_ok=True); b.build_wheel("dist")'
+          PYTHONPATH=src printf '%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-            | shac-mcp | python -c 'import json,sys; msgs=[json.loads(l) for l in sys.stdin]; assert len(msgs)==2 and msgs[0]["result"]["serverInfo"]["name"]=="shac-mcp" and len(msgs[1]["result"]["tools"])==4'
+            | PYTHONPATH=src python -m shac_mcp.server | python -c 'import json,sys; msgs=[json.loads(l) for l in sys.stdin]; assert len(msgs)==2 and msgs[0]["result"]["serverInfo"]["name"]=="shac-mcp" and len(msgs[1]["result"]["tools"])==4'
 
   trivy:
     runs-on: ubuntu-24.04
