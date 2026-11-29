@@ -1,0 +1,77 @@
+# Copyright 2026 Innodata Agentic Research
+# SPDX-License-Identifier: Apache-2.0
+"""Deterministic property-based fuzz tests (`hypothesis`) for `shac_mcp`."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+from hypothesis import given, seed, settings
+from hypothesis import strategies as st
+
+from shac_mcp.author import CommandResult, validate_monotonic_authority
+from shac_mcp.cutover import validate_health_url
+from shac_mcp.server import parse_shac_output, serve_stdio
+
+
+@seed(2026112901)
+@settings(database=None, max_examples=50, deadline=None)
+@given(raw=st.text(max_size=500))
+def test_fuzz_parse_shac_output_never_raises(raw: str) -> None:
+    checks, findings = parse_shac_output(raw)
+    assert isinstance(checks, list)
+    assert isinstance(findings, list)
+
+
+@seed(2026112902)
+@settings(database=None, max_examples=50, deadline=None)
+@given(candidate=st.text(max_size=200))
+def test_fuzz_validate_health_url_rejects_non_http_schemes(candidate: str) -> None:
+    ok, reason = validate_health_url(candidate)
+    assert isinstance(ok, bool)
+    assert isinstance(reason, str)
+    stripped = candidate.strip()
+    if ok:
+        assert stripped.startswith(("http://", "https://"))
+
+
+@seed(2026112903)
+@settings(database=None, max_examples=50, deadline=None)
+@given(
+    rule_name=st.text(max_size=40),
+    target_file=st.text(max_size=60),
+    test_file=st.text(max_size=60),
+    starlark_body=st.text(max_size=200),
+)
+def test_fuzz_validate_monotonic_authority_invariants(
+    rule_name: str,
+    target_file: str,
+    test_file: str,
+    starlark_body: str,
+) -> None:
+    repo = Path(".")
+    ok, reason = validate_monotonic_authority(
+        repo_root=repo,
+        rule_name=rule_name,
+        starlark_body=starlark_body,
+        target_file=target_file,
+        test_file=test_file,
+    )
+    assert isinstance(ok, bool)
+    assert isinstance(reason, str)
+    assert not ok or (".." not in target_file and ".." not in test_file)
+
+
+@seed(2026112904)
+@settings(database=None, max_examples=50, deadline=None)
+@given(lines=st.lists(st.text(max_size=150), max_size=10))
+def test_fuzz_serve_stdio_arbitrary_frames(lines: list[str]) -> None:
+    payload = "\n".join(lines) + "\n"
+    out = io.StringIO()
+    rc = serve_stdio(
+        io.StringIO(payload),
+        out,
+        lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+    assert rc == 0
