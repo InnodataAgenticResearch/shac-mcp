@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a deterministic bug or policy-guard edge case in shac-mcp
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Commands, JSON-RPC payload, or Starlark snippet to reproduce.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "OS, Python version, shac version, Nix or pip/uvx"
+    validations:
+      required: true

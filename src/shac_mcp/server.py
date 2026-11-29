@@ -1,3 +1,5 @@
+# Copyright 2026 Innodata Agentic Research
+# SPDX-License-Identifier: Apache-2.0
 """
 Native Shac MCP (Model Context Protocol) Stdio Server (`shac-mcp`).
 

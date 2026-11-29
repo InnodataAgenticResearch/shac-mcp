@@ -1,3 +1,5 @@
+# Copyright 2026 Innodata Agentic Research
+# SPDX-License-Identifier: Apache-2.0
 """Deterministic 100%-coverage unit tests for `shac_mcp`."""
 
 from __future__ import annotations

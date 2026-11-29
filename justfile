@@ -1,13 +1,15 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Run the full quality gate: format check, lint, strict types, 2x randomized 100%-coverage tests, and starter shac tests.
+# Run the full quality gate: root shac dogfooding, format check, lint, strict types, 2x randomized 100%-coverage tests, and starter shac tests.
 check:
+    shac test
+    shac check --all
     ruff format --check src tests
     ruff check src tests
     mypy --strict src tests
     pytest
     pytest
-    cd examples/starter && shac test
+    shac test checks/policy_test.star
 
 # Auto-format Python and Nix files.
 fmt:
@@ -20,5 +22,6 @@ test:
 
 # Run static linters and strict type checks.
 lint:
+    shac check --all
     ruff check src tests
     mypy --strict src tests

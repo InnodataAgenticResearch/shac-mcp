@@ -1,3 +1,5 @@
+# Copyright 2026 Innodata Agentic Research
+# SPDX-License-Identifier: Apache-2.0
 """
 5-Stage Transactional Nix Binary Cutover Harness (`shac-cutover-harness`).
 
