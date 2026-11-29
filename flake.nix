@@ -30,11 +30,26 @@
         pkgs:
         pkgs.python3.withPackages (
           ps: with ps; [
+            hypothesis
             pytest
             pytest-cov
             pytest-randomly
             mypy
           ]
+        );
+      pytestFor =
+        pkgs:
+        lib.hiPrio (
+          pkgs.writeShellScriptBin "pytest" ''
+            exec ${pythonFor pkgs}/bin/python3 -m pytest "$@"
+          ''
+        );
+      mypyFor =
+        pkgs:
+        lib.hiPrio (
+          pkgs.writeShellScriptBin "mypy" ''
+            exec ${pythonFor pkgs}/bin/python3 -m mypy "$@"
+          ''
         );
       shacMcpFor =
         pkgs:
@@ -61,6 +76,8 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
+            (pytestFor pkgs)
+            (mypyFor pkgs)
             (shacFor pkgs)
             (pythonFor pkgs)
             ruff
@@ -81,6 +98,8 @@
           pkgs.runCommand "shac-mcp-ci"
             {
               nativeBuildInputs = with pkgs; [
+                (pytestFor pkgs)
+                (mypyFor pkgs)
                 (shacFor pkgs)
                 (pythonFor pkgs)
                 ruff

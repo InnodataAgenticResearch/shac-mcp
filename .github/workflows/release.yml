@@ -22,15 +22,66 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - name: Build hermetic wheel via Nix (zero unpinned downloads)
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Build hermetic wheel via Nix and sign with Sigstore OIDC + SLSA predicate
+        env:
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          GITHUB_REPO_VAL: ${{ github.repository }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
         run: |
           nix build .#shac-mcp.dist --out-link result-dist
           mkdir -p dist
           cp result-dist/*.whl dist/
-      - name: Generate SLSA build provenance attestation
+          for f in dist/*.whl; do
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+            SHA256=$(sha256sum "$f" | awk '{print $1}')
+            cat > predicate.json <<EOF
+          {
+            "builder": { "id": "https://github.com/${GITHUB_REPO_VAL}/actions/runs/${GITHUB_RUN_ID_VAL}" },
+            "buildType": "https://slsa.dev/nix-flake/v1",
+            "invocation": {
+              "configSource": {
+                "uri": "git+https://github.com/${GITHUB_REPO_VAL}",
+                "digest": { "sha1": "${GITHUB_SHA_VAL}" }
+              }
+            },
+            "materials": [
+              {
+                "uri": "git+https://github.com/${GITHUB_REPO_VAL}",
+                "digest": { "sha1": "${GITHUB_SHA_VAL}" }
+              }
+            ]
+          }
+          EOF
+            cosign attest-blob --yes --predicate predicate.json --type slsaprovenance --bundle "${f}.intoto.jsonl" "$f"
+            rm -f predicate.json
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: dist/*
+      - name: Generate GitHub SLSA artifact attestation (public repositories)
+        if: github.event.repository.private == false
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "dist/*"
+          subject-path: "dist/*.whl"
       - name: Publish to PyPI via OIDC Trusted Publishing
         if: vars.ENABLE_PYPI_PUBLISH == 'true'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  github-release:
+    needs: build-and-attest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: dist
+      - name: Publish signed GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: gh release create "$TAG_NAME" dist/* --generate-notes --verify-tag

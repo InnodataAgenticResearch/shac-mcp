@@ -37,6 +37,7 @@ shac-cutover-harness = "shac_mcp.cutover:main"
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.100",
     "mypy>=1.11",
     "pytest>=8.0",
     "pytest-cov>=5.0",

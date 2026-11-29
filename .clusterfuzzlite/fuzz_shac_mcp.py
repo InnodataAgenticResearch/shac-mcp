@@ -1,0 +1,43 @@
+#!/usr/bin/python3
+# Copyright 2026 Innodata Agentic Research
+# SPDX-License-Identifier: Apache-2.0
+"""Atheris ClusterFuzzLite target for shac-mcp parsers and authority guards."""
+
+import io
+import sys
+from pathlib import Path
+
+import atheris
+
+with atheris.instrument_imports():
+    from shac_mcp.author import CommandResult, validate_monotonic_authority
+    from shac_mcp.cutover import validate_health_url
+    from shac_mcp.server import parse_shac_output, serve_stdio
+
+
+def TestOneInput(data: bytes) -> None:
+    fdp = atheris.FuzzedDataProvider(data)
+    text = fdp.ConsumeUnicodeNoSurrogates(256)
+    parse_shac_output(text)
+    validate_health_url(text)
+    validate_monotonic_authority(
+        repo_root=Path("."),
+        rule_name=fdp.ConsumeUnicodeNoSurrogates(32),
+        starlark_body=text,
+        target_file=fdp.ConsumeUnicodeNoSurrogates(32),
+        test_file=fdp.ConsumeUnicodeNoSurrogates(32),
+    )
+    serve_stdio(
+        io.StringIO(text + "\n"),
+        io.StringIO(),
+        lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+
+
+def main() -> None:
+    atheris.Setup(sys.argv, TestOneInput)
+    atheris.Fuzz()
+
+
+if __name__ == "__main__":
+    main()

@@ -30,9 +30,9 @@ jobs:
         run: |
           ruff format --check src tests
           ruff check src tests
-          mypy --strict src tests
-          pytest
-          pytest
+          python -m mypy --strict src tests
+          python -m pytest
+          python -m pytest
       - name: Non-Nix wheel build & stdio MCP smoke test
         run: |
           python -c 'import os, setuptools.build_meta as b; os.makedirs("dist", exist_ok=True); b.build_wheel("dist")'
