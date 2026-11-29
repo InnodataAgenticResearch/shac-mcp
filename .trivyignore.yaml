@@ -1,0 +1,5 @@
+misconfigurations:
+  - id: DS-0002
+    paths:
+      - ".clusterfuzzlite/Dockerfile"
+    statement: "Google OSS-Fuzz / ClusterFuzzLite base-builder-python requires root during compile_python_fuzzer into /out."
