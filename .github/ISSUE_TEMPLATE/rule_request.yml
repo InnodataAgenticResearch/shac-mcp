@@ -1,0 +1,18 @@
+name: Policy Rule Request
+description: Propose a new reusable Starlark policy check for examples/starter or checks/policy.star
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: incident
+    attributes:
+      label: Incident / Failure Pattern
+      description: What failure pattern should never happen twice?
+    validations:
+      required: true
+  - type: textarea
+    id: fixtures
+    attributes:
+      label: Positive & Negative Fixtures
+      description: Example snippet that MUST fail and clean snippet that MUST pass.
+    validations:
+      required: true

@@ -1,0 +1,11 @@
+min_shac_version: "0.1.0"
+allow_network: false
+ignore: [
+  "/examples/starter/"
+]
+passthrough_env: [
+  {
+    name: "NIX_STORE"
+    is_path: true
+  }
+]

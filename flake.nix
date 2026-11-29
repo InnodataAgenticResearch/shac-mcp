@@ -106,7 +106,14 @@
               mypy --strict src tests
               pytest
               pytest
-              (cd examples/starter && shac test)
+              git init -q
+              git config user.email "ci@example.com"
+              git config user.name "CI"
+              git commit --allow-empty -q -m "root"
+              git add -A
+              git commit -q -m "ci"
+              shac test
+              shac check --all
               PYTHONPATH=src python3 -c '
               import shutil, tempfile
               from pathlib import Path
@@ -118,8 +125,11 @@
                   default_command_runner(["git", "init", "-q"], repo)
                   default_command_runner(["git", "config", "user.email", "ci@example.com"], repo)
                   default_command_runner(["git", "config", "user.name", "CI"], repo)
+                  default_command_runner(["git", "commit", "--allow-empty", "-q", "-m", "root"], repo)
                   default_command_runner(["git", "add", "-A"], repo)
                   default_command_runner(["git", "commit", "-q", "-m", "init"], repo)
+                  t_res = default_command_runner(["shac", "test"], repo)
+                  assert t_res.returncode == 0, t_res
                   res = author_shac_rule(
                       repo_root=repo,
                       rule_name="no_debug_pdb",

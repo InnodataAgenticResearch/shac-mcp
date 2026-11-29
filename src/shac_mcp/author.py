@@ -1,3 +1,5 @@
+# Copyright 2026 Innodata Agentic Research
+# SPDX-License-Identifier: Apache-2.0
 """
 Self-Authoring Incident-to-Policy Ratchet Engine (`shac_author_rule`).
 
