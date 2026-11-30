@@ -1,38 +1,38 @@
-# The Incident-to-Policy Ratchet
+# Turning Bugs into Permanent Repo Checks
 
-## Why Prompt Rules Fail
+## Why `AGENTS.md` Rules Aren't Enough
 
-Adding a rule to `AGENTS.md` or a system prompt ("never pipe `curl` into `sh`", "never hide OOMs behind `--max-old-space-size`", "never strip HTML with a naive regex") is a **suggestion**. Prompts compact, drift across sessions, and lose salience under long context.
+Writing a rule into `AGENTS.md` or `CLAUDE.md` ("don't pipe `curl` into `sh`", "don't hide OOMs behind `--max-old-space-size`") is only a suggestion. Context compacts, sessions reset, and agents eventually forget the note.
 
-A **policy ratchet** compiles every resolved incident into deterministic, hermetic Starlark code executed by `shac`:
+`shac-mcp` turns a resolved bug into a fast, deterministic Starlark check executed by `shac`:
 
 ```text
-Incident / Postmortem
+Bug caught in review or production
         │
         ▼
   shac_author_rule (MCP)
-   ├── positive_fixtures (reproduces the incident -> must FAIL)
-   ├── negative_fixtures (clean code -> must PASS)
-   └── Monotonic Authority Guard (can only tighten, never weaken)
+   ├── Add-only rule lock (can add checks, never weaken existing ones)
+   ├── Dry-run proof in temp folder (bad sample MUST FAIL, clean sample MUST PASS)
+   └── Auto-undo if existing repo files fail shac test / shac check --all
         │
         ▼
   checks/policy.star + checks/policy_test.star
         │
         ▼
-  Blocked forever in every agent edit loop & CI run
+  Blocked automatically in every future agent session & CI run
 ```
 
 ---
 
-## Example Workflow
+## Example
 
-1. An agent (or human) discovers a script introduced `NODE_OPTIONS=--max-old-space-size=8192` to paper over a memory leak.
+1. Someone spots `NODE_OPTIONS=--max-old-space-size=8192` hiding a memory leak in `build.sh`.
 2. After fixing the root cause, the agent calls `shac_author_rule`:
    - `rule_name`: `"no_heap_limit_bandaids"`
    - `docstring`: `"Forbid --max-old-space-size memory-leak workarounds."`
    - `positive_fixtures`: `{"build.sh": "NODE_OPTIONS=--max-old-space-size=8192 npm run build\n"}`
    - `negative_fixtures`: `{"build.sh": "npm run build\n"}`
-3. `shac-mcp` proves the rule in a temporary sandbox via `testing.run(...)`, verifies the live repository passes `shac test` and `shac check --all`, and commits the rule into `checks/policy.star` and `checks/policy_test.star`.
-4. No future agent session or PR can reintroduce that failure pattern.
+3. `shac-mcp` proves the rule in a temp folder, confirms the live repo passes `shac test` and `shac check --all`, and commits the check + unit test into `checks/policy.star` and `checks/policy_test.star`.
+4. No future agent session or PR can reintroduce that bug.
 
 See [`examples/starter/`](../examples/starter/) for a working runnable example.
