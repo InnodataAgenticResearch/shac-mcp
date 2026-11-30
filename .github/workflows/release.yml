@@ -28,7 +28,9 @@ jobs:
           GITHUB_SHA_VAL: ${{ github.sha }}
           GITHUB_REPO_VAL: ${{ github.repository }}
           GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
+          python3 -c 'import os,tomllib; v=tomllib.load(open("pyproject.toml","rb"))["project"]["version"]; tag=os.environ["TAG_NAME"]; assert tag == f"v{v}", f"Tag {tag} != v{v}"'
           DIST_OUT="$(nix build .#shac-mcp.dist --no-link --print-out-paths)"
           mkdir -p dist
           cp "${DIST_OUT}"/*.whl dist/

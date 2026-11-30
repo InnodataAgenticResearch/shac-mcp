@@ -2,10 +2,12 @@
 
 load(
     "//checks/policy.star",
+    "no_hermes_md",
     "no_shell_true",
     "no_unexplained_pragma_or_disable",
     "no_unittest_mock_in_tests",
     "no_unpinned_github_actions",
+    "semver_version_sync",
     "spdx_license_headers",
 )
 
@@ -65,5 +67,38 @@ def test_spdx_license_headers():
 
     good = testing.run(spdx_license_headers, files = {
         "src/a.py": "# Copyright 2026 Innodata Agentic Research\n# SPDX-License-Identifier: Apache-2.0\nx = 1\n",
+    })
+    asserts.eq(good.findings, ())
+
+def test_no_hermes_md():
+    bad = testing.run(no_hermes_md, files = {
+        "HERMES.md": "x\n",
+    })
+    asserts.eq(len(bad.findings), 1)
+
+    good = testing.run(no_hermes_md, files = {
+        "AGENTS.md": "ok\n",
+    })
+    asserts.eq(good.findings, ())
+
+def test_semver_version_sync():
+    bad_semver = testing.run(semver_version_sync, files = {
+        "pyproject.toml": 'version = "v0.1"\n',
+        "src/shac_mcp/__init__.py": '__version__ = "v0.1"\n',
+        "nix/shac-mcp.nix": '  version = "v0.1";\n',
+    })
+    asserts.eq(len(bad_semver.findings), 1)
+
+    bad_drift = testing.run(semver_version_sync, files = {
+        "pyproject.toml": 'version = "0.2.0"\n',
+        "src/shac_mcp/__init__.py": '__version__ = "0.1.0"\n',
+        "nix/shac-mcp.nix": '  version = "0.1.0";\n',
+    })
+    asserts.eq(len(bad_drift.findings), 2)
+
+    good = testing.run(semver_version_sync, files = {
+        "pyproject.toml": 'version = "0.1.1"\n',
+        "src/shac_mcp/__init__.py": '__version__ = "0.1.1"\n',
+        "nix/shac-mcp.nix": '  version = "0.1.1";\n',
     })
     asserts.eq(good.findings, ())
