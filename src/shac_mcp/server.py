@@ -421,7 +421,15 @@ def _validate_scoped_paths(
                 [],
                 f"Invalid path '{raw}': must be a relative repo path without '..' or leading '-'.",
             )
-        if not (resolved_root / candidate).resolve().is_relative_to(resolved_root):
+        try:
+            resolved_candidate = (resolved_root / candidate).resolve()
+        except (OSError, ValueError):
+            return (
+                False,
+                [],
+                f"Invalid path '{raw}': malformed or unresolvable filesystem path.",
+            )
+        if not resolved_candidate.is_relative_to(resolved_root):
             return (
                 False,
                 [],

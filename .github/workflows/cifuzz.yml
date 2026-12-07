@@ -29,4 +29,5 @@ jobs:
           language: python
           fuzz-seconds: 60
           dry-run: false
-          upload-sarif: false
+          output-sarif: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}

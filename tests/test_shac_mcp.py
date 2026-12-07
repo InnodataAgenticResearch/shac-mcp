@@ -1052,7 +1052,14 @@ def test_adversarial_server_and_cutover_hardening(tmp_path: Path) -> None:
     # 4. Cutover input validation & health_url scheme enforcement
     ok, msg = validate_health_url("https://127.0.0.1:8080/healthz")
     assert ok and msg == "ok"
-    for bad_url in ("file:///etc/passwd", "ftp://example.com/health", "http://", "not-a-url"):
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://example.com/health",
+        "http://",
+        "not-a-url",
+        "http://[::1",
+        "\x1f//]]",
+    ):
         ok, msg = validate_health_url(bad_url)
         assert not ok and "http" in msg.lower()
 
@@ -1266,6 +1273,7 @@ def test_shac_0_1_64_check_and_fix_cli_options_and_validation(tmp_path: Path) ->
         {"paths": ["/etc/passwd"]},
         {"paths": ["../outside"]},
         {"paths": ["escape_dir_link"]},
+        {"paths": ["bad\x00null"]},
     )
     for extra in bad_check_args:
         is_err, data = dispatch_tool_call(

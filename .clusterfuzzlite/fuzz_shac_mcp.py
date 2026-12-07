@@ -12,7 +12,11 @@ import atheris
 with atheris.instrument_imports():
     from shac_mcp.author import CommandResult, validate_monotonic_authority
     from shac_mcp.cutover import validate_health_url
-    from shac_mcp.server import parse_shac_output, serve_stdio
+    from shac_mcp.server import dispatch_tool_call, parse_shac_output, serve_stdio
+
+
+def _noop_runner(cmd: list[str], cwd: Path) -> CommandResult:
+    return CommandResult(0, "", "")
 
 
 def TestOneInput(data: bytes) -> None:
@@ -27,10 +31,20 @@ def TestOneInput(data: bytes) -> None:
         target_file=fdp.ConsumeUnicodeNoSurrogates(32),
         test_file=fdp.ConsumeUnicodeNoSurrogates(32),
     )
+    dispatch_tool_call(
+        "shac_check",
+        {
+            "fail_level": fdp.ConsumeUnicodeNoSurrogates(16),
+            "only": [fdp.ConsumeUnicodeNoSurrogates(24)],
+            "paths": [fdp.ConsumeUnicodeNoSurrogates(32)],
+            "run_tests": False,
+        },
+        _noop_runner,
+    )
     serve_stdio(
         io.StringIO(text + "\n"),
         io.StringIO(),
-        lambda cmd, cwd: CommandResult(0, "", ""),
+        _noop_runner,
     )
 
 
