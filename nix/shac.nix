@@ -13,7 +13,7 @@ let
 in
 buildGoModule {
   pname = "shac";
-  version = "0-unstable-2026-10-02";
+  version = "0-unstable-2026-11-30";
   inherit src;
   vendorHash = null;
 

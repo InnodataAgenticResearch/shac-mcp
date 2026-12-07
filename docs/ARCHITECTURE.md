@@ -10,8 +10,8 @@
        ▼
   shac-mcp (src/shac_mcp/server.py)
    ├── shac_list_rules      -> lists checks in shac.star & checks/*.star
-   ├── shac_check           -> shac check [--all] + shac test -> structured JSON findings
-   ├── shac_fix             -> shac fmt + shac fix -> git diff --stat
+   ├── shac_check           -> shac check [--all] [--no-untracked] [--fail-level] [--only/--skip] [paths] + shac test -> structured JSON findings
+   ├── shac_fix             -> converged shac fix (formatters + fixers) -> remaining findings + git diff --stat
    ├── shac_author_rule     -> add-only rule lock + dry-run proof + auto-undo repo gate
    └── shac_binary_cutover  -> (optional Nix extra, disabled by default)
        │
@@ -28,7 +28,7 @@
 When an agent calls `shac_author_rule`:
 
 1. **Path & Symlink Lock:** `rule_name` must match `^[a-z][a-z0-9_]{2,63}$`; `target_file` must be `shac.star` or `checks/<name>.star` (never `*_test.star` or `shac.textproto`), `test_file` must be `checks/<name>_test.star`, and symlinks cannot escape `repo_root`.
-2. **AST Check (Add-Only):** Existing rule names across `shac.star` and `checks/*.star` are scanned. `starlark_body` is parsed with Python's `ast.parse()` so only top-level `def` functions are allowed (no `load(...)` or global reassignments), no function can overwrite an existing rule or `register_*`, `def <rule_name>(ctx):` has a valid signature, and `ctx.emit.finding(...)` is actually called.
+2. **AST Check (Add-Only):** Existing rule names across `shac.star` and `checks/*.star` are scanned. `starlark_body` is parsed with Python's `ast.parse()` so only top-level `def` functions are allowed (no `load(...)` or global reassignments), no function can overwrite an existing rule or `register_*`, `def <rule_name>(ctx):` has a valid signature, `ctx.emit.finding(...)` is actually called, and removed `shac <0.1.62` `.new_lines()` calls are rejected in favor of `.affected_lines()`.
 3. **No Sandbox Weakening or Docstring Injection:** `allow_network: true` tokens are rejected, and triple quotes / trailing backslashes in `docstring` are neutralized.
 4. **Dry-Run Proof (Temp Folder):** In an isolated temp directory, `shac_author_rule` generates a `testing.run(...)` suite and runs `shac test`:
    - `positive_fixtures` (bad example) **must** emit at least one error.
