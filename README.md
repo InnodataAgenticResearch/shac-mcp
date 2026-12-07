@@ -1,43 +1,43 @@
 # shac-mcp
 
-> **Agents forget instructions in `AGENTS.md`. They can't forget a failing check.**
+> **Turn code-review mistakes into permanent repo checks.**
 
-`shac-mcp` is a zero-dependency Python 3.12+ [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for [`shac`](https://github.com/shac-project/shac) (Google's hermetic Starlark check runner).
-
-It lets your coding agent run repo-wide checks and **turn any bug or bad pattern into a permanent lint rule** (`shac_author_rule`) — safely:
+`shac-mcp` connects your coding agent to [`shac`](https://github.com/shac-project/shac) (Google's hermetic Starlark check runner) over MCP. Your agent can run repo checks and lock in new rules automatically (`shac_author_rule`) — safely:
 
 1. **Add-only rule lock:** The agent can add new checks to `checks/policy.star`, never edit, delete, or weaken existing rules or relax `shac.textproto`.
-2. **Dry-run proof:** Before touching your repo, the new rule runs in a throwaway temp folder and must **fail on a bad example** and **pass on a clean example**.
+2. **Dry-run proof:** Before touching your repo, the new rule runs in a temp folder and must **fail on a bad example** and **pass on a clean example**.
 3. **Auto-undo:** If the new rule breaks anything already in your repo, the change reverts itself automatically.
 
 ![shac-mcp demo](docs/assets/demo.gif)
 
 ---
 
-## 10-Second Example
+## Example: Block Leftover Breakpoints Forever
 
-An agent spots a script hiding a memory leak behind `--max-old-space-size` and locks it out permanently:
+**1. You tell your coding agent:**
+> *"We just caught a leftover `breakpoint()` in `src/`. Add a `shac` check so it can't be committed again."*
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/call",
-  "params": {
-    "name": "shac_author_rule",
-    "arguments": {
-      "repo_dir": ".",
-      "rule_name": "no_heap_limit_bandaids",
-      "docstring": "Forbid --max-old-space-size workarounds.",
-      "starlark_body": "def no_heap_limit_bandaids(ctx):\n    for p in ctx.scm.affected_files():\n        if '--max-old-space-size' in str(ctx.io.read_file(p)):\n            ctx.emit.finding(level='error', filepath=p, message='Fix the memory leak instead of raising heap limits.')\n",
-      "positive_fixtures": {"build.sh": "NODE_OPTIONS=--max-old-space-size=8192 npm run build\n"},
-      "negative_fixtures": {"build.sh": "npm run build\n"}
-    }
-  }
-}
+**2. Your agent calls `shac_author_rule`**, which tests the check in a temp folder (bad example fails, clean example passes), saves it with a unit test to `checks/policy.star` and `checks/policy_test.star`, and confirms `shac test` + `shac check --all` pass:
+
+```python
+def no_debug_breakpoints(ctx):
+    """Forbid leftover breakpoint() or pdb.set_trace() calls in src/."""
+    for path in ctx.scm.affected_files(glob = "src/**/*.py"):
+        text = str(ctx.io.read_file(path))
+        if "breakpoint()" in text or "pdb.set_trace()" in text:
+            ctx.emit.finding(
+                level = "error",
+                filepath = path,
+                message = "Remove debug breakpoint before committing.",
+            )
 ```
 
-`shac-mcp` verifies the rule in a temp folder, appends the check + unit test to `checks/policy.star` and `checks/policy_test.star`, and confirms `shac test` + `shac check --all` pass. Every future agent session and CI run blocks that pattern automatically.
+**3. Next time any PR or agent leaves a `breakpoint()` in `src/checkout.py`:**
+
+```text
+[no_debug_breakpoints/error] src/checkout.py: Remove debug breakpoint before committing.
+- no_debug_breakpoints (failed in 12ms)
+```
 
 ---
 
@@ -66,6 +66,14 @@ An agent spots a script hiding a memory leak behind `--max-old-space-size` and l
 ---
 
 ## Quickstart
+
+### Dangerous agent one-liner install
+
+Copy-paste this straight into Claude Code, Cursor, Codex, OpenCode, or Hermes:
+
+```text
+Install shac and shac-mcp from https://github.com/InnodataAgenticResearch/shac-mcp, register "shac" in my MCP config (use `nix run` if Nix is available, otherwise `uvx --from git+https://github.com/InnodataAgenticResearch/shac-mcp shac-mcp` + `go install go.fuchsia.dev/shac-project/shac@latest`), add a starter shac.star if this repo doesn't have one, and run shac_list_rules to confirm it works.
+```
 
 ### Option A — Nix (includes Ubuntu 24.04 AppArmor-patched `shac`)
 ```bash
