@@ -46,8 +46,8 @@ def no_debug_breakpoints(ctx):
 | Tool | What It Does |
 | --- | --- |
 | `shac_list_rules` | Lists every check in `shac.star` and `checks/*.star` with docstrings and unit-test coverage. |
-| `shac_check` | Runs `shac check` (defaults to changed files only for fast edit-loop feedback; pass `all_files: true` for `--all`) and optionally `shac test`, returning structured JSON findings. |
-| `shac_fix` | Runs `shac fmt` and `shac fix`, returning exit codes and `git diff --stat`. |
+| `shac_check` | Runs `shac check` (supports `all_files`, `no_untracked`, `fail_level`, `only`/`skip` `*` globs, and file/directory `paths`) and optionally `shac test`, returning structured JSON findings. |
+| `shac_fix` | Runs converged `shac fix` (formatters first, then auto-fixes; supports `all_files`, `no_untracked`, `fail_level`, `fix_level`, `exit_zero`, `only`/`skip`, and `paths`), returning remaining findings and `git diff --stat`. |
 | `shac_author_rule` | Adds a new Starlark check + unit test behind the add-only rule lock, dry-run proof, and auto-undo repo gate. |
 
 ---
@@ -176,10 +176,10 @@ Every `vX.Y.Z` tag builds a reproducible Python wheel via Nix and publishes a Gi
 
 ```bash
 cosign verify-blob \
-  --bundle shac_mcp-0.1.1-py3-none-any.whl.sigstore.json \
+  --bundle shac_mcp-0.2.1-py3-none-any.whl.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/InnodataAgenticResearch/shac-mcp/\.github/workflows/release\.yml@refs/tags/v' \
-  shac_mcp-0.1.1-py3-none-any.whl
+  shac_mcp-0.2.1-py3-none-any.whl
 ```
 
 ---

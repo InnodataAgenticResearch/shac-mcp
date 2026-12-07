@@ -93,10 +93,10 @@ def no_hermes_md(ctx):
 
 def semver_version_sync(ctx):
     """Enforce valid SemVer 2.0.0 and exact parity across pyproject.toml, __init__.py, and nix/shac-mcp.nix."""
-    files = set(ctx.scm.all_files())
     required = ("pyproject.toml", "src/shac_mcp/__init__.py", "nix/shac-mcp.nix")
     for req in required:
-        if req not in files:
+        st = ctx.io.stat(req)
+        if not st or not st.is_file:
             return
     pyproj = str(ctx.io.read_file("pyproject.toml"))
     init_py = str(ctx.io.read_file("src/shac_mcp/__init__.py"))

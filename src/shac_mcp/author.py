@@ -162,6 +162,16 @@ def _has_emit_finding_call(tree: ast.AST) -> bool:
     return False
 
 
+def _has_removed_new_lines_call(tree: ast.AST) -> bool:
+    """Return True if `tree` calls `.new_lines(...)` (removed in shac 0.1.62+)."""
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "new_lines"
+        for node in ast.walk(tree)
+    )
+
+
 def validate_monotonic_authority(
     *,
     repo_root: Path,
@@ -266,6 +276,15 @@ def validate_monotonic_authority(
         return (
             False,
             "starlark_body must emit findings via `ctx.emit.finding(...)`.",
+        )
+
+    if _has_removed_new_lines_call(tree):
+        return (
+            False,
+            (
+                "Invalid starlark_body: .new_lines() was removed in shac 0.1.62+; "
+                "use .affected_lines() or .affected_lines(changed_only = True)."
+            ),
         )
 
     return True, "ok"

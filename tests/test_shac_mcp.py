@@ -1083,3 +1083,233 @@ def test_adversarial_server_and_cutover_hardening(tmp_path: Path) -> None:
             runner=fail_if_called,
         )
         assert not res["ok"] and res["failed_stage"] == "validation" and not called
+
+
+def test_shac_0_1_64_output_parsing() -> None:
+    raw = (
+        "- warn_check (warning in 4ms)\n"
+        "- notice_check (notice in 1ms)\n"
+        "- crash_check (error in 5ms): runtime failure\n"
+        "[no_unpinned_github_actions/error] .github/workflows/ci.yml(2): Pin 40-char SHA\n"
+        "[commit_msg/error] Commit a1b2c3d4(3): Missing conventional prefix\n"
+        "[commit_msg/warning] Commit deadbeef: Subject line exceeds 72 chars\n"
+        "[repo_guard/notice] Repository level advisory without filepath\n"
+        "[legacy_colon/error] src/app.py:19:7: Legacy colon span\n"
+    )
+    checks, findings = parse_shac_output(raw)
+    assert checks == [
+        {"name": "warn_check", "status": "warning", "duration": "4ms"},
+        {"name": "notice_check", "status": "notice", "duration": "1ms"},
+        {"name": "crash_check", "status": "error", "duration": "5ms"},
+    ]
+    assert findings == [
+        {
+            "check": "no_unpinned_github_actions",
+            "level": "error",
+            "filepath": ".github/workflows/ci.yml",
+            "line": 2,
+            "col": 0,
+            "message": "Pin 40-char SHA",
+        },
+        {
+            "check": "commit_msg",
+            "level": "error",
+            "filepath": "Commit a1b2c3d4",
+            "line": 3,
+            "col": 0,
+            "message": "Missing conventional prefix",
+        },
+        {
+            "check": "commit_msg",
+            "level": "warning",
+            "filepath": "Commit deadbeef",
+            "line": 0,
+            "col": 0,
+            "message": "Subject line exceeds 72 chars",
+        },
+        {
+            "check": "repo_guard",
+            "level": "notice",
+            "filepath": "",
+            "line": 0,
+            "col": 0,
+            "message": "Repository level advisory without filepath",
+        },
+        {
+            "check": "legacy_colon",
+            "level": "error",
+            "filepath": "src/app.py",
+            "line": 19,
+            "col": 7,
+            "message": "Legacy colon span",
+        },
+    ]
+
+
+def test_shac_0_1_64_check_and_fix_cli_options_and_validation(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+    recorded: list[list[str]] = []
+
+    def recording_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        assert cwd == tmp_path
+        recorded.append(cmd)
+        if len(cmd) >= 2 and cmd[1] == "check":
+            return CommandResult(
+                1,
+                "[lint_warn/warning] checks/policy.star(5): Style warning\n"
+                "- lint_warn (warning in 2ms)\n",
+                "",
+            )
+        if len(cmd) >= 2 and cmd[1] == "fix":
+            return CommandResult(
+                0,
+                "[unfixable/warning] checks/policy.star(9): Remaining warning\n"
+                "- fmt_star (success in 1ms)\n"
+                "- unfixable (warning in 2ms)\n",
+                "",
+            )
+        return CommandResult(0, " checks/policy.star | 1 +\n", "")
+
+    err_c, check_payload = dispatch_tool_call(
+        "shac_check",
+        {
+            "repo_dir": str(tmp_path),
+            "all_files": True,
+            "no_untracked": True,
+            "fail_level": "warning",
+            "only": ["bazel_*", "lint_warn"],
+            "skip": ["slow_*"],
+            "paths": ["checks", "shac.star"],
+            "run_tests": False,
+        },
+        recording_runner,
+        shac_bin="shac",
+    )
+    assert err_c is True
+    assert check_payload["ok"] is False
+    assert recorded[0] == [
+        "shac",
+        "check",
+        "--all",
+        "--no-untracked",
+        "--fail-level=warning",
+        "--only=bazel_*",
+        "--only=lint_warn",
+        "--skip=slow_*",
+        "--",
+        "checks",
+        "shac.star",
+    ]
+    assert check_payload["checks"][0]["status"] == "warning"
+    assert check_payload["findings"][0]["line"] == 5
+
+    recorded.clear()
+    err_f, fix_payload = dispatch_tool_call(
+        "shac_fix",
+        {
+            "repo_dir": str(tmp_path),
+            "all_files": True,
+            "no_untracked": True,
+            "fail_level": "warning",
+            "fix_level": "warning",
+            "exit_zero": True,
+            "only": ["fmt_*"],
+            "skip": ["heavy_*"],
+            "paths": ["checks"],
+        },
+        recording_runner,
+        shac_bin="shac",
+    )
+    assert err_f is False
+    assert fix_payload["ok"] is True
+    assert recorded[0] == [
+        "shac",
+        "fix",
+        "--all",
+        "--no-untracked",
+        "--fail-level=warning",
+        "--fix-level=warning",
+        "--exit-zero",
+        "--only=fmt_*",
+        "--skip=heavy_*",
+        "--",
+        "checks",
+    ]
+    assert all(c[1] != "fmt" for c in recorded if len(c) > 1)
+    assert len(fix_payload["checks"]) == 2
+    assert fix_payload["findings"][0]["check"] == "unfixable"
+
+    # Validation failures must never invoke subprocesses
+    outside = tmp_path.parent / "outside_check_target"
+    outside.mkdir(exist_ok=True)
+    escape_dir = tmp_path / "escape_dir_link"
+    escape_dir.symlink_to(outside)
+
+    def fail_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        raise AssertionError(f"Subprocess should not run on invalid args: {cmd}")
+
+    bad_check_args: tuple[dict[str, object], ...] = (
+        {"fail_level": "critical"},
+        {"fail_level": 123},
+        {"only": "not-a-list"},
+        {"only": [123]},
+        {"only": [""]},
+        {"only": ["-flag"]},
+        {"only": ["bad space"]},
+        {"only": ["a,b"]},
+        {"skip": "not-a-list"},
+        {"skip": ["-skip"]},
+        {"paths": "not-a-list"},
+        {"paths": [123]},
+        {"paths": [""]},
+        {"paths": ["--all"]},
+        {"paths": ["/etc/passwd"]},
+        {"paths": ["../outside"]},
+        {"paths": ["escape_dir_link"]},
+    )
+    for extra in bad_check_args:
+        is_err, data = dispatch_tool_call(
+            "shac_check",
+            {"repo_dir": str(tmp_path), **extra},
+            fail_runner,
+            shac_bin="shac",
+        )
+        assert is_err and data["ok"] is False and "error" in data
+
+    for extra_fix in (
+        {"fix_level": "fatal"},
+        {"fix_level": 99},
+        {"fail_level": "bogus"},
+        {"only": "not-a-list"},
+        {"only": ["-bad"]},
+        {"paths": ["../escape"]},
+    ):
+        is_err, data = dispatch_tool_call(
+            "shac_fix",
+            {"repo_dir": str(tmp_path), **extra_fix},
+            fail_runner,
+            shac_bin="shac",
+        )
+        assert is_err and data["ok"] is False and "error" in data
+
+
+def test_author_rejects_removed_new_lines_api_and_version_sync(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+    deprecated_body = (
+        "def no_bad_diff(ctx):\n"
+        "    for p, meta in ctx.scm.affected_files().items():\n"
+        "        for num, line in meta.new_lines():\n"
+        '            ctx.emit.finding(level = "error", filepath = p, line = num, message = line)\n'
+    )
+    ok, msg = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="no_bad_diff",
+        starlark_body=deprecated_body,
+        target_file="checks/policy.star",
+    )
+    assert not ok and "affected_lines" in msg
+
+    repo_root = Path(__file__).resolve().parents[1]
+    assert __version__ == "0.2.1"
+    assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.2.1";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")

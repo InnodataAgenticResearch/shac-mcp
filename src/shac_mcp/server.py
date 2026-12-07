@@ -8,7 +8,7 @@ Exposes 5 tools over JSON-RPC 2.0 newline-delimited stdio (`2024-11-05`):
    checks, docstrings, source files, and unit-test parity in `checks/*_test.star`.
 2. `shac_check`: Run `shac check` and `shac test`, parsing per-check status, durations,
    and finding diagnostics into structured JSON.
-3. `shac_fix`: Run `shac fmt` and `shac fix` and return git diff / status changes.
+3. `shac_fix`: Run converged `shac fix` (formatters + fixers + remaining findings) and return diff.
 4. `shac_author_rule`: Self-author a new Starlark policy rule gated by the Monotonic
    Authority Invariant and ephemeral sandbox TDD verification (`testing.run`).
 5. `shac_binary_cutover`: Execute the 5-stage transactional Nix binary cutover harness
@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -45,11 +46,15 @@ _FUNC_WITH_DOC_RE = re.compile(
 )
 _TEST_FN_RE = re.compile(r"^\s*def\s+(test_[A-Za-z0-9_]+)\s*\(", re.MULTILINE)
 _CHECK_STATUS_LINE_RE = re.compile(
-    r"^-\s+([A-Za-z0-9_./:-]+)\s+\((passed|success|failed|error)(?:\s+in\s+([^)]+))?\)"
+    r"^-\s+([A-Za-z0-9_./:-]+)\s+\((passed|success|failed|error|warning|notice)(?:\s+in\s+([^)]+))?\)"
 )
-_FINDING_HEADER_RE = re.compile(
-    r"^\[([A-Za-z0-9_.-]+)/(error|warning|notice)\]\s+([^:\s]+)(?::(\d+))?(?::(\d+))?:\s*(.*)$"
+_FINDING_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_.-]+)/(error|warning|notice)\]\s+(.*)$")
+_FINDING_LOCATION_RE = re.compile(
+    r"^(Commit\s+[0-9a-fA-F]+|[^:\s()]+)"
+    r"(?:\((\d+)\)|(?::(\d+))?(?::(\d+))?)"
+    r":\s*(.*)$"
 )
+_VALID_LEVELS = frozenset({"notice", "warning", "error"})
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
@@ -85,8 +90,36 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "boolean",
                     "description": (
                         "Pass --all to check every tracked file (default: false — checks "
-                        "affected files only for fast edit-loop feedback)."
+                        "affected files only; combinable with directory `paths`)."
                     ),
+                },
+                "no_untracked": {
+                    "type": "boolean",
+                    "description": (
+                        "Pass --no-untracked to ignore untracked scratch files in git checkouts."
+                    ),
+                },
+                "fail_level": {
+                    "type": "string",
+                    "enum": ["notice", "warning", "error"],
+                    "description": (
+                        "Minimum finding level that causes `shac check` to fail (default: 'error')."
+                    ),
+                },
+                "only": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Allowlist of check names or '*' glob patterns to run.",
+                },
+                "skip": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Denylist of check names or '*' glob patterns to skip.",
+                },
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional relative file or directory paths to analyze.",
                 },
                 "run_tests": {
                     "type": "boolean",
@@ -97,13 +130,58 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "shac_fix",
-        "description": "Run `shac fmt` and `shac fix` on the repository and return git diff.",
+        "description": (
+            "Run converged `shac fix` (formatters first, then auto-fixes, reporting remaining "
+            "findings) and return structured diagnostics plus `git diff --stat`."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "repo_dir": {
                     "type": "string",
                     "description": "Path to repository root containing shac.star (default: '.').",
+                },
+                "all_files": {
+                    "type": "boolean",
+                    "description": "Pass --all to format and fix all non-ignored files.",
+                },
+                "no_untracked": {
+                    "type": "boolean",
+                    "description": "Pass --no-untracked to ignore untracked files.",
+                },
+                "fail_level": {
+                    "type": "string",
+                    "enum": ["notice", "warning", "error"],
+                    "description": (
+                        "Minimum level of remaining findings that causes `shac fix` to fail "
+                        "(default: 'error')."
+                    ),
+                },
+                "fix_level": {
+                    "type": "string",
+                    "enum": ["notice", "warning", "error"],
+                    "description": "Minimum finding level to auto-fix (default: 'notice').",
+                },
+                "exit_zero": {
+                    "type": "boolean",
+                    "description": (
+                        "Pass --exit-zero to succeed even when unfixable findings remain."
+                    ),
+                },
+                "only": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Allowlist of check names or '*' glob patterns to run.",
+                },
+                "skip": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Denylist of check names or '*' glob patterns to skip.",
+                },
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional relative file or directory paths to format and fix.",
                 },
             },
         },
@@ -130,8 +208,9 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "starlark_body": {
                     "type": "string",
                     "description": (
-                        "Complete Starlark function `def <rule_name>(ctx): ...` "
-                        "calling `ctx.emit.finding(...)`."
+                        "Complete Starlark function `def <rule_name>(ctx): ...` calling "
+                        "`ctx.emit.finding(...)` (use `meta.affected_lines()` / `ctx.io.stat()`, "
+                        "never removed `.new_lines()`)."
                     ),
                 },
                 "positive_fixtures": {
@@ -260,7 +339,7 @@ def list_shac_rules(repo_root: Path) -> dict[str, Any]:
 
 
 def parse_shac_output(raw_output: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Parse `shac check` / `shac test` output into `(check_summaries, findings)`."""
+    """Parse `shac check` / `shac fix` / `shac test` output into `(check_summaries, findings)`."""
     checks: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
     for raw_line in raw_output.splitlines():
@@ -275,19 +354,136 @@ def parse_shac_output(raw_output: str) -> tuple[list[dict[str, Any]], list[dict[
                 }
             )
             continue
-        m_find = _FINDING_HEADER_RE.match(line)
-        if m_find:
+        m_prefix = _FINDING_PREFIX_RE.match(line)
+        if m_prefix:
+            rest = m_prefix.group(3)
+            m_loc = _FINDING_LOCATION_RE.match(rest)
+            if m_loc:
+                raw_line_num = m_loc.group(2) or m_loc.group(3)
+                raw_col_num = m_loc.group(4)
+                filepath = m_loc.group(1)
+                line_num = int(raw_line_num) if raw_line_num else 0
+                col_num = int(raw_col_num) if raw_col_num else 0
+                message = m_loc.group(5).strip()
+            else:
+                filepath = ""
+                line_num = 0
+                col_num = 0
+                message = rest.strip()
             findings.append(
                 {
-                    "check": m_find.group(1),
-                    "level": m_find.group(2),
-                    "filepath": m_find.group(3),
-                    "line": int(m_find.group(4)) if m_find.group(4) else 0,
-                    "col": int(m_find.group(5)) if m_find.group(5) else 0,
-                    "message": m_find.group(6).strip(),
+                    "check": m_prefix.group(1),
+                    "level": m_prefix.group(2),
+                    "filepath": filepath,
+                    "line": line_num,
+                    "col": col_num,
+                    "message": message,
                 }
             )
     return checks, findings
+
+
+def _validate_filter_patterns(
+    patterns: Sequence[str],
+    *,
+    label: str,
+) -> tuple[bool, list[str], str]:
+    """Validate `--only` / `--skip` check names or `*` glob patterns."""
+    cleaned: list[str] = []
+    for item in patterns:
+        val = item.strip()
+        if not val or val.startswith("-") or "," in val or any(ch.isspace() for ch in val):
+            return (
+                False,
+                [],
+                (
+                    f"Invalid {label} pattern '{item}': "
+                    "must be non-empty without whitespace, commas, or leading '-'."
+                ),
+            )
+        cleaned.append(val)
+    return True, cleaned, "ok"
+
+
+def _validate_scoped_paths(
+    repo_root: Path,
+    paths: Sequence[str],
+) -> tuple[bool, list[str], str]:
+    """Validate relative file or directory arguments confined within `repo_root`."""
+    resolved_root = repo_root.resolve()
+    cleaned: list[str] = []
+    for raw in paths:
+        val = raw.strip()
+        candidate = Path(val)
+        if not val or val.startswith("-") or candidate.is_absolute() or ".." in candidate.parts:
+            return (
+                False,
+                [],
+                f"Invalid path '{raw}': must be a relative repo path without '..' or leading '-'.",
+            )
+        if not (resolved_root / candidate).resolve().is_relative_to(resolved_root):
+            return (
+                False,
+                [],
+                f"Invalid path '{raw}': escapes repository root via symlink.",
+            )
+        cleaned.append(candidate.as_posix())
+    return True, cleaned, "ok"
+
+
+def _build_shac_command(
+    *,
+    shac_bin: str,
+    subcommand: str,
+    repo_root: Path,
+    all_files: bool = False,
+    no_untracked: bool = False,
+    fail_level: str = "",
+    fix_level: str = "",
+    exit_zero: bool = False,
+    only: Sequence[str] = (),
+    skip: Sequence[str] = (),
+    paths: Sequence[str] = (),
+) -> tuple[bool, list[str], str]:
+    """Validate CLI options and build a safe `shac <subcommand>` argument vector."""
+    if fail_level and fail_level not in _VALID_LEVELS:
+        return (
+            False,
+            [],
+            f"Invalid fail_level '{fail_level}': expected one of notice, warning, error.",
+        )
+    if fix_level and fix_level not in _VALID_LEVELS:
+        return (
+            False,
+            [],
+            f"Invalid fix_level '{fix_level}': expected one of notice, warning, error.",
+        )
+    only_ok, clean_only, only_err = _validate_filter_patterns(only, label="only")
+    if not only_ok:
+        return False, [], only_err
+    skip_ok, clean_skip, skip_err = _validate_filter_patterns(skip, label="skip")
+    if not skip_ok:
+        return False, [], skip_err
+    paths_ok, clean_paths, paths_err = _validate_scoped_paths(repo_root, paths)
+    if not paths_ok:
+        return False, [], paths_err
+
+    cmd = [shac_bin, subcommand]
+    if all_files:
+        cmd.append("--all")
+    if no_untracked:
+        cmd.append("--no-untracked")
+    if fail_level:
+        cmd.append(f"--fail-level={fail_level}")
+    if fix_level:
+        cmd.append(f"--fix-level={fix_level}")
+    if exit_zero:
+        cmd.append("--exit-zero")
+    cmd.extend(f"--only={pat}" for pat in clean_only)
+    cmd.extend(f"--skip={pat}" for pat in clean_skip)
+    if clean_paths:
+        cmd.extend(["--", *clean_paths])
+    return True, cmd, "ok"
 
 
 def run_shac_check(
@@ -295,14 +491,30 @@ def run_shac_check(
     runner: CommandRunner,
     *,
     all_files: bool = False,
+    no_untracked: bool = False,
+    fail_level: str = "",
+    only: Sequence[str] = (),
+    skip: Sequence[str] = (),
+    paths: Sequence[str] = (),
     run_tests: bool = True,
     shac_bin: str | None = None,
 ) -> dict[str, Any]:
     """Run `shac check` (and optionally `shac test`) and return structured diagnostics."""
     active_shac = shac_bin or resolve_shac_bin()
-    check_cmd = [active_shac, "check"]
-    if all_files:
-        check_cmd.append("--all")
+    cmd_ok, check_cmd, cmd_err = _build_shac_command(
+        shac_bin=active_shac,
+        subcommand="check",
+        repo_root=repo_root,
+        all_files=all_files,
+        no_untracked=no_untracked,
+        fail_level=fail_level,
+        only=only,
+        skip=skip,
+        paths=paths,
+    )
+    if not cmd_ok:
+        return {"ok": False, "error": cmd_err}
+
     check_res = runner(check_cmd, repo_root)
     combined_check = f"{check_res.stdout}\n{check_res.stderr}"
     checks, findings = parse_shac_output(combined_check)
@@ -335,20 +547,45 @@ def run_shac_fix(
     repo_root: Path,
     runner: CommandRunner,
     *,
+    all_files: bool = False,
+    no_untracked: bool = False,
+    fail_level: str = "",
+    fix_level: str = "",
+    exit_zero: bool = False,
+    only: Sequence[str] = (),
+    skip: Sequence[str] = (),
+    paths: Sequence[str] = (),
     shac_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Run `shac fmt` and `shac fix` and capture the resulting `git diff`."""
+    """Run converged `shac fix` (formatters + fixers) and capture diagnostics + `git diff`."""
     active_shac = shac_bin or resolve_shac_bin()
-    fmt_res = runner([active_shac, "fmt"], repo_root)
-    fix_res = runner([active_shac, "fix"], repo_root)
+    cmd_ok, fix_cmd, cmd_err = _build_shac_command(
+        shac_bin=active_shac,
+        subcommand="fix",
+        repo_root=repo_root,
+        all_files=all_files,
+        no_untracked=no_untracked,
+        fail_level=fail_level,
+        fix_level=fix_level,
+        exit_zero=exit_zero,
+        only=only,
+        skip=skip,
+        paths=paths,
+    )
+    if not cmd_ok:
+        return {"ok": False, "error": cmd_err}
+
+    fix_res = runner(fix_cmd, repo_root)
+    checks, findings = parse_shac_output(f"{fix_res.stdout}\n{fix_res.stderr}")
     diff_res = runner(["git", "diff", "--stat"], repo_root)
-    stderr_parts = [s.strip() for s in (fmt_res.stderr, fix_res.stderr) if s.strip()]
     return {
-        "ok": fmt_res.returncode == 0 and fix_res.returncode == 0,
-        "fmt_returncode": fmt_res.returncode,
+        "ok": fix_res.returncode == 0,
+        "fmt_returncode": fix_res.returncode,
         "fix_returncode": fix_res.returncode,
+        "checks": checks,
+        "findings": findings,
         "git_diff_stat": diff_res.stdout.strip(),
-        "stderr": "\n".join(stderr_parts),
+        "stderr": fix_res.stderr.strip(),
     }
 
 
@@ -357,6 +594,51 @@ def list_tool_definitions(*, enable_cutover: bool = False) -> list[dict[str, Any
     if enable_cutover:
         return list(TOOL_DEFINITIONS)
     return [t for t in TOOL_DEFINITIONS if t["name"] != "shac_binary_cutover"]
+
+
+def _extract_str_arg(arguments: dict[str, Any], key: str) -> tuple[bool, str, str]:
+    raw = arguments.get(key)
+    if raw is None:
+        return True, "", "ok"
+    if not isinstance(raw, str):
+        return False, "", f"Invalid {key}: expected string."
+    return True, raw.strip(), "ok"
+
+
+def _extract_str_list_arg(arguments: dict[str, Any], key: str) -> tuple[bool, list[str], str]:
+    raw = arguments.get(key)
+    if raw is None:
+        return True, [], "ok"
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        return False, [], f"Invalid {key}: expected list of strings."
+    return True, list(raw), "ok"
+
+
+def _parse_common_cli_args(arguments: dict[str, Any]) -> tuple[bool, dict[str, Any], str]:
+    lvl_ok, fail_level, lvl_err = _extract_str_arg(arguments, "fail_level")
+    if not lvl_ok:
+        return False, {}, lvl_err
+    only_ok, only_list, only_err = _extract_str_list_arg(arguments, "only")
+    if not only_ok:
+        return False, {}, only_err
+    skip_ok, skip_list, skip_err = _extract_str_list_arg(arguments, "skip")
+    if not skip_ok:
+        return False, {}, skip_err
+    paths_ok, paths_list, paths_err = _extract_str_list_arg(arguments, "paths")
+    if not paths_ok:
+        return False, {}, paths_err
+    return (
+        True,
+        {
+            "all_files": bool(arguments.get("all_files", False)),
+            "no_untracked": bool(arguments.get("no_untracked", False)),
+            "fail_level": fail_level,
+            "only": only_list,
+            "skip": skip_list,
+            "paths": paths_list,
+        },
+        "ok",
+    )
 
 
 def dispatch_tool_call(
@@ -375,19 +657,34 @@ def dispatch_tool_call(
         return False, list_shac_rules(repo_root)
 
     if name == "shac_check":
-        all_files = bool(arguments.get("all_files", False))
+        common_ok, common_opts, common_err = _parse_common_cli_args(arguments)
+        if not common_ok:
+            return True, {"ok": False, "error": common_err}
         run_tests = bool(arguments.get("run_tests", True))
         res = run_shac_check(
             repo_root,
             runner,
-            all_files=all_files,
+            **common_opts,
             run_tests=run_tests,
             shac_bin=shac_bin,
         )
         return not bool(res["ok"]), res
 
     if name == "shac_fix":
-        res = run_shac_fix(repo_root, runner, shac_bin=shac_bin)
+        common_ok, common_opts, common_err = _parse_common_cli_args(arguments)
+        if not common_ok:
+            return True, {"ok": False, "error": common_err}
+        fix_ok, fix_level, fix_err = _extract_str_arg(arguments, "fix_level")
+        if not fix_ok:
+            return True, {"ok": False, "error": fix_err}
+        res = run_shac_fix(
+            repo_root,
+            runner,
+            **common_opts,
+            fix_level=fix_level,
+            exit_zero=bool(arguments.get("exit_zero", False)),
+            shac_bin=shac_bin,
+        )
         return not bool(res["ok"]), res
 
     if name == "shac_author_rule":

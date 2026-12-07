@@ -336,12 +336,15 @@ def default_command_runner(  # pragma: no cover - subprocess boundary
     cwd: Path,
 ) -> CommandResult:
     """Execute `cmd` in `cwd` using `subprocess.run`, handling missing executables cleanly."""
+    import os
     import subprocess
 
+    clean_env = {k: v for k, v in os.environ.items() if k != "GITHUB_RUN_ID"}
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(cwd),
+            env=clean_env,
             capture_output=True,
             text=True,
             check=False,
