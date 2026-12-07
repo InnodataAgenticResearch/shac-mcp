@@ -25,8 +25,8 @@ from pathlib import Path
 from typing import Any
 
 _RULE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
-_TARGET_PATH_RE = re.compile(r"^(?:shac\.star|checks/[A-Za-z0-9][A-Za-z0-9_.-]*\.star)$")
-_TEST_PATH_RE = re.compile(r"^checks/[A-Za-z0-9][A-Za-z0-9_.-]*_test\.star$")
+_TARGET_PATH_RE = re.compile(r"^(?:shac\.star|checks/[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.star)$")
+_TEST_PATH_RE = re.compile(r"^checks/[A-Za-z0-9][A-Za-z0-9_.-]{0,120}_test\.star$")
 _DEF_NAME_RE = re.compile(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.MULTILINE)
 _REGISTER_CALL_RE = re.compile(
     r"shac\.register_check\(\s*(?:shac\.check\(\s*)?([A-Za-z_][A-Za-z0-9_]*)"
@@ -224,8 +224,9 @@ def validate_monotonic_authority(
 
     try:
         tree = ast.parse(starlark_body)
-    except SyntaxError as exc:
-        return False, f"Invalid Starlark syntax in starlark_body: {exc.msg}."
+    except (SyntaxError, ValueError) as exc:
+        detail = exc.msg if isinstance(exc, SyntaxError) else str(exc)
+        return False, f"Invalid Starlark syntax in starlark_body: {detail}."
 
     seen_defs: set[str] = set()
     target_def: ast.FunctionDef | None = None

@@ -41,7 +41,13 @@ HealthProber = Callable[[str], tuple[bool, int, str]]
 
 def validate_health_url(url: str) -> tuple[bool, str]:
     """Ensure `url` uses an explicit `http://` or `https://` scheme with a host."""
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return (
+            False,
+            f"Invalid health_url '{url}': must use http:// or https:// with a host.",
+        )
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return (
             False,
