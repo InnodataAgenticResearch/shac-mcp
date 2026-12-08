@@ -170,9 +170,12 @@ def test_gate_integrity_invariants():
 
 def test_no_secrets_in_workflow_if_conditionals():
     bad = testing.run(no_secrets_in_workflow_if_conditionals, files = {
-        ".github/workflows/renovate.yml": "steps:\n  - if: vars.APP_ID != '' && secrets.APP_KEY != ''\n",
+        ".github/workflows/renovate.yml": (
+            "jobs:\n  j:\n    if: secrets.JOB_KEY != ''\n" +
+            "    steps:\n      - if: vars.APP_ID != '' && secrets.APP_KEY != ''\n"
+        ),
     })
-    asserts.eq(len(bad.findings), 1)
+    asserts.eq(len(bad.findings), 2)
 
     good = testing.run(no_secrets_in_workflow_if_conditionals, files = {
         ".github/workflows/renovate.yml": "steps:\n  - if: vars.APP_ID != ''\n",

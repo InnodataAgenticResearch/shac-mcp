@@ -213,7 +213,7 @@ def no_secrets_in_workflow_if_conditionals(ctx):
             continue
         lines = str(ctx.io.read_file(path)).splitlines()
         for idx, line in enumerate(lines, 1):
-            if ctx.re.match(r"^\s*if:\s*.*\bsecrets\.[A-Za-z_]", line):
+            if ctx.re.match(r"^\s*-?\s*if:\s*.*\bsecrets\.[A-Za-z_]", line):
                 ctx.emit.finding(
                     level = "error",
                     filepath = path,
