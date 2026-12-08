@@ -12,7 +12,7 @@ from hypothesis import strategies as st
 
 from shac_mcp.author import CommandResult, validate_monotonic_authority
 from shac_mcp.cutover import validate_health_url
-from shac_mcp.server import parse_shac_output, serve_stdio
+from shac_mcp.server import dispatch_tool_call, parse_shac_output, serve_stdio
 
 
 @seed(2026112901)
@@ -75,3 +75,26 @@ def test_fuzz_serve_stdio_arbitrary_frames(lines: list[str]) -> None:
         lambda cmd, cwd: CommandResult(0, "", ""),
     )
     assert rc == 0
+
+
+@seed(2026120701)
+@settings(database=None, max_examples=50, deadline=None)
+@given(vars_map=st.dictionaries(st.text(max_size=24), st.text(max_size=40), max_size=4))
+def test_fuzz_vars_override_never_injects_flags(vars_map: dict[str, str]) -> None:
+    recorded: list[list[str]] = []
+
+    def capture(cmd: list[str], cwd: Path) -> CommandResult:
+        recorded.append(cmd)
+        return CommandResult(0, "", "")
+
+    is_err, res = dispatch_tool_call(
+        "shac_check",
+        {"run_tests": False, "vars": vars_map},
+        capture,
+        shac_bin="shac",
+    )
+    if not is_err:
+        assert res["ok"] is True
+        for arg in recorded[0][2:]:
+            assert arg.startswith("--var=")
+            assert "\n" not in arg and "\r" not in arg and "\x00" not in arg

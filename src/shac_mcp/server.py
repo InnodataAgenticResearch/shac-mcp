@@ -22,7 +22,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -55,6 +55,7 @@ _FINDING_LOCATION_RE = re.compile(
     r":\s*(.*)$"
 )
 _VALID_LEVELS = frozenset({"notice", "warning", "error"})
+_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
@@ -125,6 +126,14 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "boolean",
                     "description": "Also run `shac test` on checks/*_test.star (default: true).",
                 },
+                "vars": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": (
+                        "Optional runtime variable overrides passed as `--var=key=value` "
+                        "(variables must be declared in shac.textproto, e.g. automated_pr=true)."
+                    ),
+                },
             },
         },
     },
@@ -182,6 +191,14 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional relative file or directory paths to format and fix.",
+                },
+                "vars": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": (
+                        "Optional runtime variable overrides passed as `--var=key=value` "
+                        "(variables must be declared in shac.textproto)."
+                    ),
                 },
             },
         },
@@ -439,6 +456,27 @@ def _validate_scoped_paths(
     return True, cleaned, "ok"
 
 
+def _validate_vars_map(
+    vars_map: Mapping[str, str] | None,
+) -> tuple[bool, list[str], str]:
+    """Validate `--var=key=value` overrides against CLI flag or newline/NUL injection."""
+    if not vars_map:
+        return True, [], "ok"
+    flags: list[str] = []
+    for key, value in sorted(vars_map.items()):
+        if not _VAR_NAME_RE.match(key) or "\x00" in value or "\n" in value or "\r" in value:
+            return (
+                False,
+                [],
+                (
+                    f"Invalid vars entry '{key}': key must match [A-Za-z_][A-Za-z0-9_]* "
+                    "and value must be single-line without NUL bytes."
+                ),
+            )
+        flags.append(f"--var={key}={value}")
+    return True, flags, "ok"
+
+
 def _build_shac_command(
     *,
     shac_bin: str,
@@ -452,6 +490,7 @@ def _build_shac_command(
     only: Sequence[str] = (),
     skip: Sequence[str] = (),
     paths: Sequence[str] = (),
+    vars: Mapping[str, str] | None = None,
 ) -> tuple[bool, list[str], str]:
     """Validate CLI options and build a safe `shac <subcommand>` argument vector."""
     if fail_level and fail_level not in _VALID_LEVELS:
@@ -472,6 +511,9 @@ def _build_shac_command(
     skip_ok, clean_skip, skip_err = _validate_filter_patterns(skip, label="skip")
     if not skip_ok:
         return False, [], skip_err
+    vars_ok, var_flags, vars_err = _validate_vars_map(vars)
+    if not vars_ok:
+        return False, [], vars_err
     paths_ok, clean_paths, paths_err = _validate_scoped_paths(repo_root, paths)
     if not paths_ok:
         return False, [], paths_err
@@ -489,6 +531,7 @@ def _build_shac_command(
         cmd.append("--exit-zero")
     cmd.extend(f"--only={pat}" for pat in clean_only)
     cmd.extend(f"--skip={pat}" for pat in clean_skip)
+    cmd.extend(var_flags)
     if clean_paths:
         cmd.extend(["--", *clean_paths])
     return True, cmd, "ok"
@@ -504,6 +547,7 @@ def run_shac_check(
     only: Sequence[str] = (),
     skip: Sequence[str] = (),
     paths: Sequence[str] = (),
+    vars: Mapping[str, str] | None = None,
     run_tests: bool = True,
     shac_bin: str | None = None,
 ) -> dict[str, Any]:
@@ -519,6 +563,7 @@ def run_shac_check(
         only=only,
         skip=skip,
         paths=paths,
+        vars=vars,
     )
     if not cmd_ok:
         return {"ok": False, "error": cmd_err}
@@ -563,6 +608,7 @@ def run_shac_fix(
     only: Sequence[str] = (),
     skip: Sequence[str] = (),
     paths: Sequence[str] = (),
+    vars: Mapping[str, str] | None = None,
     shac_bin: str | None = None,
 ) -> dict[str, Any]:
     """Run converged `shac fix` (formatters + fixers) and capture diagnostics + `git diff`."""
@@ -579,6 +625,7 @@ def run_shac_fix(
         only=only,
         skip=skip,
         paths=paths,
+        vars=vars,
     )
     if not cmd_ok:
         return {"ok": False, "error": cmd_err}
@@ -622,6 +669,17 @@ def _extract_str_list_arg(arguments: dict[str, Any], key: str) -> tuple[bool, li
     return True, list(raw), "ok"
 
 
+def _extract_str_dict_arg(arguments: dict[str, Any], key: str) -> tuple[bool, dict[str, str], str]:
+    raw = arguments.get(key)
+    if raw is None:
+        return True, {}, "ok"
+    if not isinstance(raw, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in raw.items()
+    ):
+        return False, {}, f"Invalid {key}: expected mapping of string keys to string values."
+    return True, dict(raw), "ok"
+
+
 def _parse_common_cli_args(arguments: dict[str, Any]) -> tuple[bool, dict[str, Any], str]:
     lvl_ok, fail_level, lvl_err = _extract_str_arg(arguments, "fail_level")
     if not lvl_ok:
@@ -635,6 +693,9 @@ def _parse_common_cli_args(arguments: dict[str, Any]) -> tuple[bool, dict[str, A
     paths_ok, paths_list, paths_err = _extract_str_list_arg(arguments, "paths")
     if not paths_ok:
         return False, {}, paths_err
+    vars_ok, vars_map, vars_err = _extract_str_dict_arg(arguments, "vars")
+    if not vars_ok:
+        return False, {}, vars_err
     return (
         True,
         {
@@ -644,6 +705,7 @@ def _parse_common_cli_args(arguments: dict[str, Any]) -> tuple[bool, dict[str, A
             "only": only_list,
             "skip": skip_list,
             "paths": paths_list,
+            "vars": vars_map,
         },
         "ok",
     )

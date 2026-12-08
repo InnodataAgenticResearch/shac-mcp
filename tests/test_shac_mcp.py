@@ -1321,3 +1321,67 @@ def test_author_rejects_removed_new_lines_api_and_version_sync(tmp_path: Path) -
     assert __version__ == "0.2.1"
     assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert 'version = "0.2.1";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
+
+
+def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+    recorded: list[list[str]] = []
+
+    def recording_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        recorded.append(cmd)
+        return CommandResult(0, "- automated_pr_blast_radius (passed in 1ms)\n", "")
+
+    err_c, check_res = dispatch_tool_call(
+        "shac_check",
+        {
+            "repo_dir": str(tmp_path),
+            "all_files": True,
+            "run_tests": False,
+            "vars": {"env": "ci", "automated_pr": "true"},
+        },
+        recording_runner,
+        shac_bin="shac",
+    )
+    assert not err_c and check_res["ok"] is True
+    assert recorded[0] == [
+        "shac",
+        "check",
+        "--all",
+        "--var=automated_pr=true",
+        "--var=env=ci",
+    ]
+
+    recorded.clear()
+    err_f, fix_res = dispatch_tool_call(
+        "shac_fix",
+        {
+            "repo_dir": str(tmp_path),
+            "vars": {"automated_pr": "true"},
+        },
+        recording_runner,
+        shac_bin="shac",
+    )
+    assert not err_f and fix_res["ok"] is True
+    assert recorded[0] == ["shac", "fix", "--var=automated_pr=true"]
+
+    def fail_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        raise AssertionError(f"Subprocess should not run on invalid vars: {cmd}")
+
+    for bad_vars in (
+        "not-a-dict",
+        {"": "true"},
+        {"-flag": "true"},
+        {"1leading_digit": "true"},
+        {"bad=key": "true"},
+        {"bad space": "true"},
+        {"automated_pr": 123},
+        {"automated_pr": "bad\nnewline"},
+        {"automated_pr": "bad\x00null"},
+    ):
+        is_err, payload = dispatch_tool_call(
+            "shac_check",
+            {"repo_dir": str(tmp_path), "vars": bad_vars},
+            fail_runner,
+            shac_bin="shac",
+        )
+        assert is_err and payload["ok"] is False and "vars" in payload["error"]

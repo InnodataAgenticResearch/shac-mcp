@@ -37,6 +37,7 @@ def TestOneInput(data: bytes) -> None:
             "fail_level": fdp.ConsumeUnicodeNoSurrogates(16),
             "only": [fdp.ConsumeUnicodeNoSurrogates(24)],
             "paths": [fdp.ConsumeUnicodeNoSurrogates(32)],
+            "vars": {fdp.ConsumeUnicodeNoSurrogates(16): fdp.ConsumeUnicodeNoSurrogates(24)},
             "run_tests": False,
         },
         _noop_runner,

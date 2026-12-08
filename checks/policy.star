@@ -37,7 +37,7 @@ def no_unittest_mock_in_tests(ctx):
                 )
 
 def no_unexplained_pragma_or_disable(ctx):
-    """Coverage/linter exclusions must include a `- <reason>` explanation on the same line."""
+    """Coverage/linter/type exclusions must include a `- <reason>` explanation on the same line."""
     for path in ctx.scm.affected_files():
         if not (path.startswith("src/") or path.startswith("tests/")) or not path.endswith(".py"):
             continue
@@ -49,6 +49,20 @@ def no_unexplained_pragma_or_disable(ctx):
                     filepath = path,
                     line = idx,
                     message = "`# pragma: no cover` requires `- <reason>` on the same line.",
+                )
+            if "# type: ignore" in line and not ctx.re.match(r".*#\s*type:\s*ignore(\[[^\]]+\])?\s*-\s*\S+", line):
+                ctx.emit.finding(
+                    level = "error",
+                    filepath = path,
+                    line = idx,
+                    message = "`# type: ignore` requires `- <reason>` on the same line.",
+                )
+            if "# noqa" in line and not ctx.re.match(r".*#\s*noqa(:[A-Za-z0-9,\s]+)?\s*-\s*\S+", line):
+                ctx.emit.finding(
+                    level = "error",
+                    filepath = path,
+                    line = idx,
+                    message = "`# noqa` requires `- <reason>` on the same line.",
                 )
 
 def no_shell_true(ctx):
@@ -131,6 +145,67 @@ def semver_version_sync(ctx):
             message = "Nix derivation version '%s' does not match pyproject.toml version '%s'." % (v_nix, v_py),
         )
 
+_PROTECTED_AUTOMATED_PR_EXACT_PATHS = {
+    ".github/CODEOWNERS": True,
+    "AGENTS.md": True,
+    "SECURITY.md": True,
+    "STANDARDS.md": True,
+    "shac.star": True,
+    "shac.textproto": True,
+}
+
+def automated_pr_blast_radius(ctx):
+    """Block edits to workflows, governance, or Starlark policy files when `automated_pr=true`."""
+    if ctx.vars.get("automated_pr") != "true":
+        return
+    for path in ctx.scm.affected_files():
+        if (
+            path in _PROTECTED_AUTOMATED_PR_EXACT_PATHS or
+            path.startswith(".github/workflows/") or
+            path.startswith("checks/")
+        ):
+            ctx.emit.finding(
+                level = "error",
+                filepath = path,
+                message = "Automated PRs (automated_pr=true) must not modify protected workflow, governance, or policy file '%s'." % path,
+            )
+
+def gate_integrity_invariants(ctx):
+    """Block weakening of 100% coverage, strict typing, Trivy hard-fail, or shac network isolation."""
+    st_shac = ctx.io.stat("shac.textproto")
+    if st_shac and st_shac.is_file:
+        shac_cfg = str(ctx.io.read_file("shac.textproto"))
+        if ctx.re.match(r"(?m)^\s*allow_network\s*:\s*true\b", shac_cfg):
+            ctx.emit.finding(
+                level = "error",
+                filepath = "shac.textproto",
+                message = "shac.textproto must keep `allow_network: false` to preserve hermetic sandbox isolation.",
+            )
+    st_py = ctx.io.stat("pyproject.toml")
+    if st_py and st_py.is_file:
+        pyproj = str(ctx.io.read_file("pyproject.toml"))
+        if not ctx.re.match(r"(?m)^\s*fail_under\s*=\s*100(\.0+)?\s*$", pyproj):
+            ctx.emit.finding(
+                level = "error",
+                filepath = "pyproject.toml",
+                message = "pyproject.toml must preserve `fail_under = 100` coverage floor.",
+            )
+        if "[tool.mypy]" in pyproj and not ctx.re.match(r"(?m)^\s*strict\s*=\s*true\s*$", pyproj):
+            ctx.emit.finding(
+                level = "error",
+                filepath = "pyproject.toml",
+                message = "pyproject.toml must preserve `strict = true` under [tool.mypy].",
+            )
+    st_ci = ctx.io.stat(".github/workflows/ci.yml")
+    if st_ci and st_ci.is_file:
+        ci_yml = str(ctx.io.read_file(".github/workflows/ci.yml"))
+        if "trivy-action" in ci_yml and 'exit-code: "1"' not in ci_yml and "exit-code: '1'" not in ci_yml:
+            ctx.emit.finding(
+                level = "error",
+                filepath = ".github/workflows/ci.yml",
+                message = "Trivy security gate in .github/workflows/ci.yml must preserve `exit-code: \"1\"`.",
+            )
+
 def register_policy_checks():
     shac.register_check(no_unpinned_github_actions)
     shac.register_check(no_unittest_mock_in_tests)
@@ -139,3 +214,5 @@ def register_policy_checks():
     shac.register_check(spdx_license_headers)
     shac.register_check(no_hermes_md)
     shac.register_check(semver_version_sync)
+    shac.register_check(automated_pr_blast_radius)
+    shac.register_check(gate_integrity_invariants)

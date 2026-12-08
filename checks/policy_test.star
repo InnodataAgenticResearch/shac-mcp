@@ -2,6 +2,8 @@
 
 load(
     "//checks/policy.star",
+    "automated_pr_blast_radius",
+    "gate_integrity_invariants",
     "no_hermes_md",
     "no_shell_true",
     "no_unexplained_pragma_or_disable",
@@ -39,12 +41,16 @@ def test_no_unittest_mock_in_tests():
 
 def test_no_unexplained_pragma_or_disable():
     bad = testing.run(no_unexplained_pragma_or_disable, files = {
-        "src/a.py": "if False:  # pragma: no cover\n    pass\n",
+        "src/a.py": "if False:  # pragma: no cover\nx = 1  # type: ignore[assignment]\ny = 2  # noqa: F401\n",
     })
-    asserts.eq(len(bad.findings), 1)
+    asserts.eq(len(bad.findings), 3)
 
     good = testing.run(no_unexplained_pragma_or_disable, files = {
-        "src/a.py": "if __name__ == '__main__':  # pragma: no cover - script entrypoint\n    pass\n",
+        "src/a.py": (
+            "if __name__ == '__main__':  # pragma: no cover - script entrypoint\n" +
+            "x = 1  # type: ignore[assignment] - external stub gap\n" +
+            "y = 2  # noqa: F401 - re-export\n"
+        ),
     })
     asserts.eq(good.findings, ())
 
@@ -105,5 +111,58 @@ def test_semver_version_sync():
         "pyproject.toml": 'version = "0.2.1"\n',
         "src/shac_mcp/__init__.py": '__version__ = "0.2.1"\n',
         "nix/shac-mcp.nix": '  version = "0.2.1";\n',
+    })
+    asserts.eq(good.findings, ())
+
+def test_automated_pr_blast_radius():
+    blocked = testing.run(
+        automated_pr_blast_radius,
+        files = {
+            ".github/workflows/ci.yml": "name: CI\n",
+            "checks/policy.star": "# touched\n",
+            "SECURITY.md": "# touched\n",
+            "uv.lock": "version = 1\n",
+        },
+        vars = {"automated_pr": "true"},
+    )
+    asserts.eq(
+        sorted([f.filepath for f in blocked.findings]),
+        [".github/workflows/ci.yml", "SECURITY.md", "checks/policy.star"],
+    )
+
+    allowed_bot = testing.run(
+        automated_pr_blast_radius,
+        files = {
+            "flake.lock": "{}\n",
+            "nix/shac.nix": "{ }\n",
+            "uv.lock": "version = 1\n",
+            "src/shac_mcp/server.py": "# allowed adaptation\n",
+        },
+        vars = {"automated_pr": "true"},
+    )
+    asserts.eq(allowed_bot.findings, ())
+
+    human_pr = testing.run(
+        automated_pr_blast_radius,
+        files = {
+            ".github/workflows/ci.yml": "name: CI\n",
+            "checks/policy.star": "# human edit\n",
+        },
+        vars = {"automated_pr": "false"},
+    )
+    asserts.eq(human_pr.findings, ())
+
+def test_gate_integrity_invariants():
+    bad = testing.run(gate_integrity_invariants, files = {
+        "shac.textproto": "allow_network: true\n",
+        "pyproject.toml": "[tool.mypy]\nstrict = false\n[tool.coverage.report]\nfail_under = 80\n",
+        ".github/workflows/ci.yml": "uses: aquasecurity/trivy-action@abc\nwith:\n  exit-code: \"0\"\n",
+    })
+    asserts.eq(len(bad.findings), 4)
+
+    good = testing.run(gate_integrity_invariants, files = {
+        "shac.textproto": "allow_network: false\n",
+        "pyproject.toml": "[tool.mypy]\nstrict = true\n[tool.coverage.report]\nfail_under = 100\n",
+        ".github/workflows/ci.yml": "uses: aquasecurity/trivy-action@abc\nwith:\n  exit-code: \"1\"\n",
     })
     asserts.eq(good.findings, ())
