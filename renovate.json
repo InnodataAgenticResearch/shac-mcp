@@ -1,0 +1,76 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "branchPrefix": "renovate/",
+  "timezone": "UTC",
+  "schedule": [
+    "before 4am on every day"
+  ],
+  "nix": {
+    "enabled": true
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true
+  },
+  "platformAutomerge": true,
+  "automerge": true,
+  "automergeType": "pr",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track upstream shac-project/shac commit SHA in flake.nix",
+      "managerFilePatterns": [
+        "/^flake\\.nix$/"
+      ],
+      "matchStrings": [
+        "url\\s*=\\s*\"github:shac-project/shac/(?<currentDigest>[0-9a-f]{40})\";"
+      ],
+      "depNameTemplate": "shac-project/shac",
+      "packageNameTemplate": "https://github.com/shac-project/shac.git",
+      "datasourceTemplate": "git-refs",
+      "currentValueTemplate": "main",
+      "versioningTemplate": "git"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Group lockstep Nix, upstream shac, Python, and GitHub Action updates into one atomic PR",
+      "matchManagers": [
+        "nix",
+        "pep621",
+        "pip_requirements",
+        "github-actions",
+        "custom.regex"
+      ],
+      "groupName": "lockstep-toolchain-and-deps",
+      "automerge": true
+    },
+    {
+      "description": "Require human review on major semver jumps",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false
+    }
+  ],
+  "postUpgradeTasks": {
+    "commands": [
+      "bash scripts/renovate_post_upgrade.sh"
+    ],
+    "fileFilters": [
+      "flake.nix",
+      "flake.lock",
+      "nix/shac.nix",
+      "shac.textproto",
+      "examples/starter/shac.textproto",
+      "pyproject.toml",
+      "uv.lock",
+      ".github/requirements-ci.txt"
+    ],
+    "executionMode": "branch"
+  }
+}

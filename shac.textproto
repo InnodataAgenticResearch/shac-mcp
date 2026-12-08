@@ -3,6 +3,13 @@ allow_network: false
 ignore: [
   "/examples/starter/"
 ]
+vars: [
+  {
+    name: "automated_pr"
+    description: "Set to 'true' on automated dependency/bot branches (renovate/*, auto/*) to forbid protected workflow, governance, and policy edits."
+    default: "false"
+  }
+]
 passthrough_env: [
   {
     name: "NIX_STORE"
