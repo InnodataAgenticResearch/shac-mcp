@@ -16,6 +16,7 @@ Enforces two invariants before any Starlark check can be added to a repository:
 from __future__ import annotations
 
 import ast
+import contextlib
 import os
 import re
 import tempfile
@@ -172,6 +173,89 @@ def _has_removed_new_lines_call(tree: ast.AST) -> bool:
     )
 
 
+def _is_ctx_os_attr(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "os"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "ctx"
+    )
+
+
+def _is_ctx_os_exec_attr(node: ast.AST) -> bool:
+    return isinstance(node, ast.Attribute) and node.attr == "exec" and _is_ctx_os_attr(node.value)
+
+
+def _validate_exec_and_network_ast(
+    tree: ast.AST,
+    *,
+    allow_exec_rules: bool,
+) -> tuple[bool, str]:
+    """Enforce AST-level `ctx.os`, `getattr`, and `allow_network` guards."""
+    allowed_ctx_os_nodes: set[int] = set()
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+        ):
+            return (
+                False,
+                "Authority violation: getattr(...) is forbidden in authored Starlark rules.",
+            )
+
+        if isinstance(node, ast.Call) and _is_ctx_os_exec_attr(node.func):
+            if not allow_exec_rules:
+                return (
+                    False,
+                    (
+                        "Authority violation: ctx.os.exec(...) is forbidden by default. "
+                        "Start shac-mcp with --allow-exec-rules or SHAC_MCP_ALLOW_EXEC_RULES=1 "
+                        "to permit offline exec rules."
+                    ),
+                )
+            assert isinstance(node.func, ast.Attribute)
+            allowed_ctx_os_nodes.add(id(node.func.value))
+
+            if len(node.args) >= 5 or any(isinstance(a, ast.Starred) for a in node.args):
+                return (
+                    False,
+                    (
+                        "Authority violation: ctx.os.exec(...) may not pass positional argument "
+                        "index 4 (allow_network) or starred *args."
+                    ),
+                )
+            for kw in node.keywords:
+                if kw.arg is None:
+                    return (
+                        False,
+                        "Authority violation: ctx.os.exec(...) may not use **kwargs unpacking.",
+                    )
+                if kw.arg == "allow_network" and not (
+                    isinstance(kw.value, ast.Constant) and kw.value.value is False
+                ):
+                    return (
+                        False,
+                        (
+                            "Authority violation: ctx.os.exec(...) allow_network must be omitted "
+                            "or literally False."
+                        ),
+                    )
+
+    for node in ast.walk(tree):
+        if _is_ctx_os_attr(node) and id(node) not in allowed_ctx_os_nodes:
+            return (
+                False,
+                (
+                    "Authority violation: direct ctx.os access is forbidden "
+                    "(only offline ctx.os.exec(...) is permitted with --allow-exec-rules)."
+                ),
+            )
+
+    return True, "ok"
+
+
 def validate_monotonic_authority(
     *,
     repo_root: Path,
@@ -179,6 +263,7 @@ def validate_monotonic_authority(
     starlark_body: str,
     target_file: str,
     test_file: str = "checks/policy_test.star",
+    allow_exec_rules: bool = False,
 ) -> tuple[bool, str]:
     """
     Verify the proposed rule satisfies the Monotonic Authority Invariant:
@@ -287,6 +372,13 @@ def validate_monotonic_authority(
                 "use .affected_lines() or .affected_lines(changed_only = True)."
             ),
         )
+
+    exec_ok, exec_msg = _validate_exec_and_network_ast(
+        tree,
+        allow_exec_rules=allow_exec_rules,
+    )
+    if not exec_ok:
+        return False, exec_msg
 
     return True, "ok"
 
@@ -409,6 +501,31 @@ def _append_unit_test_to_test_source(
     return f"{updated.rstrip()}\n\n\n{test_fn}"
 
 
+def _collect_missing_parent_dirs(repo_root: Path, file_path: Path) -> list[Path]:
+    """Return nonexistent parent directories between `file_path` and `repo_root` (deepest first)."""
+    resolved_root = repo_root.resolve()
+    missing: list[Path] = []
+    cur = file_path.parent
+    while cur != resolved_root and cur != repo_root and not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:  # pragma: no cover - filesystem root guard
+            break
+        cur = parent
+    return missing
+
+
+def _remove_empty_dirs(dirs: list[Path]) -> None:
+    """Remove directories in deepest-first order if they exist and are empty."""
+    seen: set[Path] = set()
+    for d in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
+        if d in seen or not d.is_dir():
+            continue
+        seen.add(d)
+        with contextlib.suppress(OSError):
+            d.rmdir()
+
+
 def author_shac_rule(
     *,
     repo_root: Path,
@@ -421,6 +538,7 @@ def author_shac_rule(
     target_file: str = "checks/policy.star",
     test_file: str = "checks/policy_test.star",
     shac_bin: str | None = None,
+    allow_exec_rules: bool = False,
 ) -> dict[str, Any]:
     """
     Validate, sandbox-test (`shac test`), live-verify (`shac check --all`), and
@@ -451,6 +569,7 @@ def author_shac_rule(
         starlark_body=normalized_body,
         target_file=target_file,
         test_file=test_file,
+        allow_exec_rules=allow_exec_rules,
     )
     if not valid:
         return {
@@ -492,16 +611,20 @@ def author_shac_rule(
                 "stderr": sandbox_res.stderr,
             }
 
-    # Stage 2: Atomic Write with Rollback on Live Repo Failure
+    # Stage 2: Atomic Write with Surgical Byte/Dir Rollback on Live Repo Failure
     target_path = repo_root / target_file
     test_path = repo_root / test_file
+    created_dirs = _collect_missing_parent_dirs(repo_root, target_path)
+    created_dirs.extend(_collect_missing_parent_dirs(repo_root, test_path))
     target_path.parent.mkdir(parents=True, exist_ok=True)
     test_path.parent.mkdir(parents=True, exist_ok=True)
 
     target_existed = target_path.is_file()
     test_existed = test_path.is_file()
-    orig_target = target_path.read_text(encoding="utf-8") if target_existed else ""
-    orig_test = test_path.read_text(encoding="utf-8") if test_existed else ""
+    orig_target_bytes = target_path.read_bytes() if target_existed else b""
+    orig_test_bytes = test_path.read_bytes() if test_existed else b""
+    orig_target = orig_target_bytes.decode("utf-8") if target_existed else ""
+    orig_test = orig_test_bytes.decode("utf-8") if test_existed else ""
 
     new_target = _inject_rule_into_policy_source(orig_target, rule_name, normalized_body)
     new_test = _append_unit_test_to_test_source(
@@ -515,19 +638,35 @@ def author_shac_rule(
     target_path.write_text(new_target, encoding="utf-8")
     test_path.write_text(new_test, encoding="utf-8")
 
-    runner([active_shac, "fmt"], repo_root)
+    def _rollback() -> None:
+        if target_existed:
+            target_path.write_bytes(orig_target_bytes)
+        else:
+            target_path.unlink(missing_ok=True)
+        if test_existed:
+            test_path.write_bytes(orig_test_bytes)
+        else:
+            test_path.unlink(missing_ok=True)
+        _remove_empty_dirs(created_dirs)
+
+    fmt_res = runner([active_shac, "fmt", target_file, test_file], repo_root)
+    if fmt_res.returncode != 0 and "no checks to run" not in fmt_res.stderr.lower():
+        _rollback()
+        return {
+            "ok": False,
+            "stage": "live_repo_gate",
+            "error": (
+                "Rule passed sandbox TDD but failed targeted `shac fmt`; changes rolled back."
+            ),
+            "fmt_stdout": fmt_res.stdout,
+            "fmt_stderr": fmt_res.stderr,
+        }
+
     repo_test_res = runner([active_shac, "test"], repo_root)
     repo_check_res = runner([active_shac, "check", "--all"], repo_root)
 
     if repo_test_res.returncode != 0 or repo_check_res.returncode != 0:
-        if target_existed:
-            target_path.write_text(orig_target, encoding="utf-8")
-        else:
-            target_path.unlink(missing_ok=True)
-        if test_existed:
-            test_path.write_text(orig_test, encoding="utf-8")
-        else:
-            test_path.unlink(missing_ok=True)
+        _rollback()
         return {
             "ok": False,
             "stage": "live_repo_gate",

@@ -337,24 +337,47 @@ def run_binary_cutover(
     )
 
 
-def default_command_runner(  # pragma: no cover - subprocess boundary
+DEFAULT_COMMAND_TIMEOUT = 120.0
+
+
+def _run_subprocess(
     cmd: list[str],
     cwd: Path,
+    *,
+    timeout: float = DEFAULT_COMMAND_TIMEOUT,
+    run_fn: Callable[..., Any] | None = None,
 ) -> CommandResult:
-    """Execute `cmd` in `cwd` using `subprocess.run`, handling missing executables cleanly."""
+    """Execute `cmd` in `cwd` with `stdin=DEVNULL` and a hard timeout (exit 124 on timeout)."""
     import os
     import subprocess
 
+    active_run = run_fn if run_fn is not None else subprocess.run
     clean_env = {k: v for k, v in os.environ.items() if k != "GITHUB_RUN_ID"}
     try:
-        proc = subprocess.run(
+        proc = active_run(
             cmd,
             cwd=str(cwd),
             env=clean_env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            timeout=timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired as exc:
+        out_text = (
+            exc.stdout.decode("utf-8", errors="replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        err_text = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        timeout_msg = f"Command timed out after {timeout:g}s: {' '.join(cmd)}"
+        combined_err = f"{err_text}\n{timeout_msg}".strip() if err_text else timeout_msg
+        return CommandResult(returncode=124, stdout=out_text, stderr=combined_err)
     except FileNotFoundError:
         exe = cmd[0] if cmd else ""
         return CommandResult(
@@ -368,10 +391,31 @@ def default_command_runner(  # pragma: no cover - subprocess boundary
     except OSError as exc:
         return CommandResult(returncode=126, stdout="", stderr=str(exc))
     return CommandResult(
-        returncode=proc.returncode,
-        stdout=proc.stdout,
-        stderr=proc.stderr,
+        returncode=int(proc.returncode),
+        stdout=str(proc.stdout),
+        stderr=str(proc.stderr),
     )
+
+
+def make_command_runner(timeout: float = DEFAULT_COMMAND_TIMEOUT) -> CommandRunner:
+    """Build a `CommandRunner` enforcing `stdin=DEVNULL` and `timeout` seconds."""
+    if timeout <= 0:
+        raise ValueError(f"command_timeout must be > 0, got {timeout}")
+
+    def _runner(
+        cmd: list[str], cwd: Path
+    ) -> CommandResult:  # pragma: no cover - subprocess closure
+        return _run_subprocess(cmd, cwd, timeout=timeout)
+
+    return _runner
+
+
+def default_command_runner(  # pragma: no cover - subprocess boundary
+    cmd: list[str],
+    cwd: Path,
+) -> CommandResult:
+    """Execute `cmd` in `cwd` using `subprocess.run` with `stdin=DEVNULL` and 120s timeout."""
+    return _run_subprocess(cmd, cwd, timeout=DEFAULT_COMMAND_TIMEOUT)
 
 
 def build_parser() -> argparse.ArgumentParser:

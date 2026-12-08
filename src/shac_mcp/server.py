@@ -33,8 +33,9 @@ from shac_mcp.author import (
     resolve_shac_bin,
 )
 from shac_mcp.cutover import (
+    DEFAULT_COMMAND_TIMEOUT,
     HealthProber,
-    default_command_runner,
+    make_command_runner,
     run_binary_cutover,
 )
 
@@ -711,6 +712,59 @@ def _parse_common_cli_args(arguments: dict[str, Any]) -> tuple[bool, dict[str, A
     )
 
 
+def _resolve_confined_path(
+    raw_path: str,
+    *,
+    allowed_root: Path | None,
+    label: str,
+    base_dir: Path | None = None,
+) -> tuple[bool, Path, str]:
+    """Resolve `raw_path` and verify it stays inside `allowed_root` when confinement is enabled."""
+    anchor = base_dir if base_dir is not None else (allowed_root or Path.cwd())
+    cleaned = raw_path.strip()
+    try:
+        candidate = Path(cleaned) if cleaned else anchor
+        if not candidate.is_absolute():
+            candidate = anchor / candidate
+        resolved = candidate.resolve()
+    except (OSError, ValueError):
+        return (
+            False,
+            anchor.resolve(),
+            f"Invalid {label} '{raw_path}': malformed or unresolvable filesystem path.",
+        )
+    if allowed_root is not None:
+        resolved_allowed = allowed_root.resolve()
+        if not resolved.is_relative_to(resolved_allowed):
+            return (
+                False,
+                resolved,
+                (
+                    f"Authority violation: {label} '{raw_path}' resolves outside "
+                    f"allowed root '{resolved_allowed}'."
+                ),
+            )
+    return True, resolved, "ok"
+
+
+def _parse_bool_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
+def _resolve_command_timeout(cli_timeout: float | None) -> float:
+    if cli_timeout is not None:
+        if cli_timeout <= 0:
+            raise ValueError(f"--command-timeout must be > 0, got {cli_timeout}")
+        return cli_timeout
+    raw_env = os.environ.get("SHAC_MCP_COMMAND_TIMEOUT", "").strip()
+    if raw_env:
+        val = float(raw_env)
+        if val <= 0:
+            raise ValueError(f"SHAC_MCP_COMMAND_TIMEOUT must be > 0, got {raw_env!r}")
+        return val
+    return DEFAULT_COMMAND_TIMEOUT
+
+
 def dispatch_tool_call(
     name: str,
     arguments: dict[str, Any],
@@ -719,9 +773,20 @@ def dispatch_tool_call(
     shac_bin: str | None = None,
     health_prober: HealthProber | None = None,
     enable_cutover: bool = False,
+    allowed_root: Path | None = None,
+    allow_exec_rules: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """Dispatch one `shac-mcp` tool call and return `(is_error, payload)`."""
-    repo_root = Path(str(arguments.get("repo_dir") or ".")).resolve()
+    if name not in {t["name"] for t in TOOL_DEFINITIONS}:
+        return True, {"error": f"Unknown shac-mcp tool: {name}"}
+
+    repo_ok, repo_root, repo_err = _resolve_confined_path(
+        str(arguments.get("repo_dir") or ""),
+        allowed_root=allowed_root,
+        label="repo_dir",
+    )
+    if not repo_ok:
+        return True, {"ok": False, "error": repo_err}
 
     if name == "shac_list_rules":
         return False, list_shac_rules(repo_root)
@@ -777,39 +842,47 @@ def dispatch_tool_call(
             target_file=str(arguments.get("target_file") or "checks/policy.star"),
             test_file=str(arguments.get("test_file") or "checks/policy_test.star"),
             shac_bin=shac_bin,
+            allow_exec_rules=allow_exec_rules,
         )
         return not bool(res["ok"]), res
 
-    if name == "shac_binary_cutover":
-        if not enable_cutover:
-            return True, {
-                "error": (
-                    "shac_binary_cutover is disabled by default. "
-                    "Start shac-mcp with --enable-cutover or SHAC_MCP_ENABLE_CUTOVER=1."
-                )
-            }
-        raw_probes = arguments.get("watchdog_probes", 2)
-        if isinstance(raw_probes, bool) or not isinstance(raw_probes, int):
-            return True, {"error": "Invalid watchdog_probes: expected integer."}
-        receipt_arg = str(arguments.get("receipt_out") or "").strip()
-        receipt_path = Path(receipt_arg) if receipt_arg else None
-        res = run_binary_cutover(
-            repo_root=repo_root,
-            flake_ref=str(arguments.get("flake_ref") or ""),
-            binary_name=str(arguments.get("binary_name") or ""),
-            runner=runner,
-            systemd_unit=str(arguments.get("systemd_unit") or ""),
-            user_service=bool(arguments.get("user_service", True)),
-            health_url=str(arguments.get("health_url") or ""),
-            smoke_arg=str(arguments.get("smoke_arg") or "--help"),
-            watchdog_probes=raw_probes,
-            shac_bin=shac_bin,
-            health_prober=health_prober,
-            receipt_out=receipt_path,
+    if not enable_cutover:
+        return True, {
+            "error": (
+                "shac_binary_cutover is disabled by default. "
+                "Start shac-mcp with --enable-cutover or SHAC_MCP_ENABLE_CUTOVER=1."
+            )
+        }
+    raw_probes = arguments.get("watchdog_probes", 2)
+    if isinstance(raw_probes, bool) or not isinstance(raw_probes, int):
+        return True, {"error": "Invalid watchdog_probes: expected integer."}
+    receipt_arg = str(arguments.get("receipt_out") or "").strip()
+    receipt_path: Path | None = None
+    if receipt_arg:
+        rcpt_ok, resolved_rcpt, rcpt_err = _resolve_confined_path(
+            receipt_arg,
+            allowed_root=allowed_root,
+            label="receipt_out",
+            base_dir=repo_root,
         )
-        return not bool(res["ok"]), res
-
-    return True, {"error": f"Unknown shac-mcp tool: {name}"}
+        if not rcpt_ok:
+            return True, {"ok": False, "error": rcpt_err}
+        receipt_path = resolved_rcpt
+    res = run_binary_cutover(
+        repo_root=repo_root,
+        flake_ref=str(arguments.get("flake_ref") or ""),
+        binary_name=str(arguments.get("binary_name") or ""),
+        runner=runner,
+        systemd_unit=str(arguments.get("systemd_unit") or ""),
+        user_service=bool(arguments.get("user_service", True)),
+        health_url=str(arguments.get("health_url") or ""),
+        smoke_arg=str(arguments.get("smoke_arg") or "--help"),
+        watchdog_probes=raw_probes,
+        shac_bin=shac_bin,
+        health_prober=health_prober,
+        receipt_out=receipt_path,
+    )
+    return not bool(res["ok"]), res
 
 
 def handle_mcp_message(
@@ -819,6 +892,8 @@ def handle_mcp_message(
     shac_bin: str | None = None,
     health_prober: HealthProber | None = None,
     enable_cutover: bool = False,
+    allowed_root: Path | None = None,
+    allow_exec_rules: bool = False,
 ) -> dict[str, Any] | None:
     """Handle one JSON-RPC 2.0 MCP message; returns None for notifications without an `id`."""
     method = msg.get("method")
@@ -882,6 +957,8 @@ def handle_mcp_message(
             shac_bin=shac_bin,
             health_prober=health_prober,
             enable_cutover=enable_cutover,
+            allowed_root=allowed_root,
+            allow_exec_rules=allow_exec_rules,
         )
         return {
             "jsonrpc": "2.0",
@@ -907,6 +984,8 @@ def serve_stdio(
     shac_bin: str | None = None,
     health_prober: HealthProber | None = None,
     enable_cutover: bool = False,
+    allowed_root: Path | None = None,
+    allow_exec_rules: bool = False,
 ) -> int:
     """Read newline-delimited JSON-RPC 2.0 MCP messages from `stdin` and write responses."""
     for raw_line in stdin:
@@ -939,6 +1018,8 @@ def serve_stdio(
             shac_bin=shac_bin,
             health_prober=health_prober,
             enable_cutover=enable_cutover,
+            allowed_root=allowed_root,
+            allow_exec_rules=allow_exec_rules,
         )
         if resp is not None:
             stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
@@ -968,6 +1049,38 @@ def build_parser() -> argparse.ArgumentParser:
             "(also enabled via SHAC_MCP_ENABLE_CUTOVER=1)."
         ),
     )
+    parser.add_argument(
+        "--root",
+        default="",
+        help=(
+            "Allowed workspace root confining repo_dir and receipt_out "
+            "(defaults to $SHAC_MCP_ROOT or startup cwd)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-any-repo-dir",
+        action="store_true",
+        default=False,
+        help=(
+            "Disable --root confinement and allow arbitrary repo_dir/receipt_out paths "
+            "(also enabled via SHAC_MCP_ALLOW_ANY_REPO_DIR=1)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-exec-rules",
+        action="store_true",
+        default=False,
+        help=(
+            "Permit shac_author_rule to author offline ctx.os.exec(...) rules "
+            "(also enabled via SHAC_MCP_ALLOW_EXEC_RULES=1; allow_network=True remains blocked)."
+        ),
+    )
+    parser.add_argument(
+        "--command-timeout",
+        type=float,
+        default=None,
+        help=("Hard subprocess timeout in seconds (defaults to $SHAC_MCP_COMMAND_TIMEOUT or 120)."),
+    )
     return parser
 
 
@@ -982,9 +1095,18 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
     active_shac = args.shac_bin.strip() or resolve_shac_bin()
-    active_runner = runner or default_command_runner
-    enable_cutover = bool(args.enable_cutover) or (
-        os.environ.get("SHAC_MCP_ENABLE_CUTOVER", "").strip().lower() in {"1", "true", "yes"}
+    timeout_s = _resolve_command_timeout(args.command_timeout)
+    active_runner = runner or make_command_runner(timeout=timeout_s)
+    enable_cutover = bool(args.enable_cutover) or _parse_bool_env("SHAC_MCP_ENABLE_CUTOVER")
+    allow_any_repo_dir = bool(args.allow_any_repo_dir) or _parse_bool_env(
+        "SHAC_MCP_ALLOW_ANY_REPO_DIR"
+    )
+    allow_exec_rules = bool(args.allow_exec_rules) or _parse_bool_env("SHAC_MCP_ALLOW_EXEC_RULES")
+    root_arg = args.root.strip() or os.environ.get("SHAC_MCP_ROOT", "").strip()
+    allowed_root: Path | None = (
+        None
+        if allow_any_repo_dir
+        else (Path(root_arg).resolve() if root_arg else Path.cwd().resolve())
     )
     return serve_stdio(
         stdin or sys.stdin,
@@ -993,6 +1115,8 @@ def main(
         shac_bin=active_shac,
         health_prober=health_prober,
         enable_cutover=enable_cutover,
+        allowed_root=allowed_root,
+        allow_exec_rules=allow_exec_rules,
     )
 
 

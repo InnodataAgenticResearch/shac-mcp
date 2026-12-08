@@ -8,6 +8,8 @@ import io
 import json
 from pathlib import Path
 
+import pytest
+
 from shac_mcp import __version__
 from shac_mcp.author import (
     CommandResult,
@@ -749,7 +751,7 @@ def test_mcp_server_dispatch_and_stdio_protocol(tmp_path: Path) -> None:
     stdin_buf = io.StringIO(requests + "\n")
     stdout_buf = io.StringIO()
     rc = server_main(
-        ["--shac-bin", "shac"],
+        ["--shac-bin", "shac", "--root", str(tmp_path)],
         stdin=stdin_buf,
         stdout=stdout_buf,
         runner=fake_runner,
@@ -1385,3 +1387,356 @@ def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None
             shac_bin="shac",
         )
         assert is_err and payload["ok"] is False and "vars" in payload["error"]
+
+
+def test_author_ast_exec_network_and_getattr_guards(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+
+    exec_offline = (
+        "def run_tool_check(ctx):\n"
+        '    res = ctx.os.exec(["echo", "ok"]).wait()\n'
+        "    if res.retcode != 0:\n"
+        '        ctx.emit.finding(level = "error", message = "failed")\n'
+    )
+    exec_explicit_false = (
+        "def run_tool_false(ctx):\n"
+        '    res = ctx.os.exec(["echo", "ok"], allow_network = False).wait()\n'
+        "    if res.retcode != 0:\n"
+        '        ctx.emit.finding(level = "error", message = "failed")\n'
+    )
+
+    # Blocked by default
+    ok_def, msg_def = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="run_tool_check",
+        starlark_body=exec_offline,
+        target_file="checks/policy.star",
+    )
+    assert not ok_def and "allow-exec-rules" in msg_def
+
+    # Permitted when opt-in allow_exec_rules=True and offline
+    ok_opt, _ = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="run_tool_check",
+        starlark_body=exec_offline,
+        target_file="checks/policy.star",
+        allow_exec_rules=True,
+    )
+    assert ok_opt
+
+    ok_false, _ = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="run_tool_false",
+        starlark_body=exec_explicit_false,
+        target_file="checks/policy.star",
+        allow_exec_rules=True,
+    )
+    assert ok_false
+
+    # Bypasses must all be rejected even with allow_exec_rules=True
+    bypass_cases = [
+        (
+            "exec_net_true",
+            "def exec_net_true(ctx):\n"
+            '    ctx.os.exec(["curl", "x"], allow_network = True)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "literally False",
+        ),
+        (
+            "exec_net_int",
+            "def exec_net_int(ctx):\n"
+            '    ctx.os.exec(["curl", "x"], allow_network = 1)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "literally False",
+        ),
+        (
+            "exec_net_var",
+            "def exec_net_var(ctx):\n"
+            "    flag = True\n"
+            '    ctx.os.exec(["curl", "x"], allow_network = flag)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "literally False",
+        ),
+        (
+            "exec_pos_five",
+            "def exec_pos_five(ctx):\n"
+            '    ctx.os.exec(["curl"], ".", {}, [0], True)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "positional argument index 4",
+        ),
+        (
+            "exec_starred",
+            "def exec_starred(ctx):\n"
+            '    a = [["curl"], ".", {}, [0], True]\n'
+            "    ctx.os.exec(*a)\n"
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "starred *args",
+        ),
+        (
+            "exec_kwargs",
+            "def exec_kwargs(ctx):\n"
+            '    kw = {"allow_network": True}\n'
+            '    ctx.os.exec(["curl"], **kw)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "**kwargs",
+        ),
+        (
+            "exec_getattr",
+            "def exec_getattr(ctx):\n"
+            '    fn = getattr(ctx, "os")\n'
+            '    ctx.emit.finding(level = "error", message = str(fn))\n',
+            "getattr",
+        ),
+        (
+            "exec_alias_os",
+            "def exec_alias_os(ctx):\n"
+            "    o = ctx.os\n"
+            '    o.exec(["curl"], allow_network = True)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "direct ctx.os",
+        ),
+    ]
+    for rname, body, needle in bypass_cases:
+        ok_b, msg_b = validate_monotonic_authority(
+            repo_root=tmp_path,
+            rule_name=rname,
+            starlark_body=body,
+            target_file="checks/policy.star",
+            allow_exec_rules=True,
+        )
+        assert not ok_b and needle in msg_b, (rname, ok_b, msg_b)
+
+
+def test_author_surgical_rollback_targeted_fmt_and_dir_cleanup(tmp_path: Path) -> None:
+    from shac_mcp.author import _remove_empty_dirs
+
+    # Fresh repo with NO checks/ directory yet and an unrelated dirty file
+    (tmp_path / "shac.textproto").write_text('min_shac_version: "0.1.0"\nallow_network: false\n')
+    dirty = tmp_path / "unrelated.star"
+    dirty.write_bytes(b"x=1\r\n")
+
+    rule_body = (
+        "def no_foo_literal(ctx):\n"
+        "    for p in ctx.scm.affected_files():\n"
+        '        if "FOO" in str(ctx.io.read_file(p)):\n'
+        '            ctx.emit.finding(level = "error", filepath = p, message = "no FOO")\n'
+    )
+    recorded_cmds: list[list[str]] = []
+
+    def fail_fmt_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        recorded_cmds.append(cmd)
+        if cmd[1] == "fmt":
+            return CommandResult(1, "", "fmt failed")
+        return CommandResult(0, "", "")
+
+    res = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_foo_literal",
+        docstring="Forbid FOO literal.",
+        starlark_body=rule_body,
+        positive_fixtures={"a.txt": "FOO"},
+        negative_fixtures={"a.txt": "bar"},
+        runner=fail_fmt_runner,
+        target_file="checks/new_policy.star",
+        test_file="checks/new_policy_test.star",
+        shac_bin="shac",
+    )
+    assert res["ok"] is False and res["stage"] == "live_repo_gate"
+    assert "targeted `shac fmt`" in res["error"]
+    assert ["shac", "fmt", "checks/new_policy.star", "checks/new_policy_test.star"] in recorded_cmds
+    # Newly created files and empty checks/ dir were cleanly removed; unrelated file untouched
+    assert not (tmp_path / "checks").exists()
+    assert dirty.read_bytes() == b"x=1\r\n"
+
+    # Existing CRLF files are restored byte-for-byte on live repo check failure
+    checks_dir = tmp_path / "checks"
+    checks_dir.mkdir()
+    orig_pol = b'def existing_ok(ctx):\r\n    ctx.emit.finding(level = "error", message = "ok")\r\n'
+    orig_tst = b'load("//checks/policy.star", "existing_ok")\r\n'
+    (checks_dir / "policy.star").write_bytes(orig_pol)
+    (checks_dir / "policy_test.star").write_bytes(orig_tst)
+
+    def fail_check_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[1] == "fmt":
+            return CommandResult(1, "", "shac: no checks to run\n")
+        if cmd[1] == "check":
+            return CommandResult(1, "", "check failed")
+        return CommandResult(0, "", "")
+
+    res2 = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_foo_literal",
+        docstring="Forbid FOO literal.",
+        starlark_body=rule_body,
+        positive_fixtures={"a.txt": "FOO"},
+        negative_fixtures={"a.txt": "bar"},
+        runner=fail_check_runner,
+        shac_bin="shac",
+    )
+    assert res2["ok"] is False
+    assert (checks_dir / "policy.star").read_bytes() == orig_pol
+    assert (checks_dir / "policy_test.star").read_bytes() == orig_tst
+
+    # _remove_empty_dirs ignores duplicates, non-existent dirs, and non-empty dirs
+    nonempty = tmp_path / "keep_me"
+    nonempty.mkdir()
+    (nonempty / "file.txt").write_text("hi", encoding="utf-8")
+    _remove_empty_dirs([nonempty, nonempty, tmp_path / "does_not_exist"])
+    assert nonempty.is_dir()
+
+
+def test_root_confinement_and_cli_security_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shac_mcp.server import _resolve_command_timeout
+    from shac_mcp.server import main as server_main
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _seed_sample_repo(workspace)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _seed_sample_repo(outside)
+    symlink_escape = workspace / "link_out"
+    symlink_escape.symlink_to(outside)
+
+    # repo_dir escaping allowed_root (direct or symlink) is rejected across tools
+    for bad_dir in (str(outside), "../outside", str(symlink_escape), "bad\x00path"):
+        is_err, data = dispatch_tool_call(
+            "shac_list_rules",
+            {"repo_dir": bad_dir},
+            lambda cmd, cwd: CommandResult(0, "", ""),
+            allowed_root=workspace,
+        )
+        assert is_err and data["ok"] is False and "error" in data
+
+    # receipt_out escaping allowed_root is rejected on shac_binary_cutover
+    is_err_r, data_r = dispatch_tool_call(
+        "shac_binary_cutover",
+        {
+            "repo_dir": str(workspace),
+            "flake_ref": ".#pkg",
+            "binary_name": "shac-mcp",
+            "receipt_out": str(outside / "escape.json"),
+        },
+        lambda cmd, cwd: CommandResult(0, "", ""),
+        enable_cutover=True,
+        allowed_root=workspace,
+    )
+    assert is_err_r and "receipt_out" in data_r["error"]
+
+    # Relative receipt_out inside allowed_root resolves cleanly; omitted receipt_out also works
+    is_err_in, _ = dispatch_tool_call(
+        "shac_binary_cutover",
+        {
+            "repo_dir": ".",
+            "flake_ref": ".#pkg",
+            "binary_name": "shac-mcp",
+            "receipt_out": "receipt.json",
+        },
+        lambda cmd, cwd: CommandResult(1, "", "stop at stage1"),
+        enable_cutover=True,
+        allowed_root=workspace,
+    )
+    assert is_err_in and (workspace / "receipt.json").is_file()
+
+    is_err_no_rcpt, _ = dispatch_tool_call(
+        "shac_binary_cutover",
+        {
+            "repo_dir": ".",
+            "flake_ref": ".#pkg",
+            "binary_name": "shac-mcp",
+        },
+        lambda cmd, cwd: CommandResult(1, "", "stop at stage1"),
+        enable_cutover=True,
+        allowed_root=workspace,
+    )
+    assert is_err_no_rcpt
+
+    # CLI flags: --root, --allow-any-repo-dir, --allow-exec-rules, --command-timeout
+    out = io.StringIO()
+    req = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "shac_list_rules", "arguments": {"repo_dir": str(outside)}},
+        }
+    )
+    rc = server_main(
+        ["--root", str(workspace), "--command-timeout", "30"],
+        stdin=io.StringIO(req + "\n"),
+        stdout=out,
+        runner=lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+    assert rc == 0
+    resp = json.loads(out.getvalue().strip())
+    assert resp["result"]["isError"] is True
+
+    out2 = io.StringIO()
+    rc2 = server_main(
+        ["--allow-any-repo-dir", "--allow-exec-rules"],
+        stdin=io.StringIO(req + "\n"),
+        stdout=out2,
+        runner=lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+    assert rc2 == 0
+    resp2 = json.loads(out2.getvalue().strip())
+    assert resp2["result"]["isError"] is False
+
+    # _resolve_command_timeout validation
+    assert _resolve_command_timeout(15.0) == 15.0
+    with pytest.raises(ValueError, match="--command-timeout"):
+        _resolve_command_timeout(0.0)
+    monkeypatch.setenv("SHAC_MCP_COMMAND_TIMEOUT", "45")
+    assert _resolve_command_timeout(None) == 45.0
+    monkeypatch.setenv("SHAC_MCP_COMMAND_TIMEOUT", "-5")
+    with pytest.raises(ValueError, match="SHAC_MCP_COMMAND_TIMEOUT"):
+        _resolve_command_timeout(None)
+
+
+def test_subprocess_runner_devnull_timeout_and_errors(tmp_path: Path) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    from shac_mcp.cutover import _run_subprocess, make_command_runner
+
+    captured_kwargs: dict[str, object] = {}
+
+    def ok_run(cmd: list[str], **kwargs: object) -> object:
+        captured_kwargs.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    res = _run_subprocess(["echo", "hi"], tmp_path, timeout=42.0, run_fn=ok_run)
+    assert res == CommandResult(0, "ok", "")
+    assert captured_kwargs["stdin"] is subprocess.DEVNULL
+    assert captured_kwargs["timeout"] == 42.0
+
+    def timeout_bytes(cmd: list[str], **kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0, output=b"partial", stderr=b"err")
+
+    t1 = _run_subprocess(["sleep", "9"], tmp_path, timeout=5.0, run_fn=timeout_bytes)
+    assert t1.returncode == 124 and t1.stdout == "partial" and "timed out after 5s" in t1.stderr
+
+    def timeout_str(cmd: list[str], **kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0, output="out", stderr=None)
+
+    t2 = _run_subprocess(["sleep", "9"], tmp_path, timeout=5.0, run_fn=timeout_str)
+    assert t2.returncode == 124 and t2.stdout == "out" and "timed out after 5s" in t2.stderr
+
+    def missing_bin(cmd: list[str], **kwargs: object) -> object:
+        raise FileNotFoundError("nope")
+
+    m_res = _run_subprocess(["missing-tool"], tmp_path, run_fn=missing_bin)
+    assert m_res.returncode == 127 and "Executable not found" in m_res.stderr
+
+    def os_err(cmd: list[str], **kwargs: object) -> object:
+        raise PermissionError("denied")
+
+    o_res = _run_subprocess(["bad-tool"], tmp_path, run_fn=os_err)
+    assert o_res.returncode == 126 and "denied" in o_res.stderr
+
+    assert callable(make_command_runner(timeout=10.0))
+    with pytest.raises(ValueError, match="command_timeout"):
+        make_command_runner(timeout=0)
