@@ -28,7 +28,7 @@ jobs:
 
       - name: Mint Updater GitHub App token (when UPDATER_APP_ID is configured)
         id: app_token
-        if: vars.UPDATER_APP_ID != '' && secrets.UPDATER_APP_PRIVATE_KEY != ''
+        if: vars.UPDATER_APP_ID != ''
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.UPDATER_APP_ID }}

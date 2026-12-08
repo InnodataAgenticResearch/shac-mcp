@@ -5,6 +5,7 @@ load(
     "automated_pr_blast_radius",
     "gate_integrity_invariants",
     "no_hermes_md",
+    "no_secrets_in_workflow_if_conditionals",
     "no_shell_true",
     "no_unexplained_pragma_or_disable",
     "no_unittest_mock_in_tests",
@@ -164,5 +165,16 @@ def test_gate_integrity_invariants():
         "shac.textproto": "allow_network: false\n",
         "pyproject.toml": "[tool.mypy]\nstrict = true\n[tool.coverage.report]\nfail_under = 100\n",
         ".github/workflows/ci.yml": "uses: aquasecurity/trivy-action@abc\nwith:\n  exit-code: \"1\"\n",
+    })
+    asserts.eq(good.findings, ())
+
+def test_no_secrets_in_workflow_if_conditionals():
+    bad = testing.run(no_secrets_in_workflow_if_conditionals, files = {
+        ".github/workflows/renovate.yml": "steps:\n  - if: vars.APP_ID != '' && secrets.APP_KEY != ''\n",
+    })
+    asserts.eq(len(bad.findings), 1)
+
+    good = testing.run(no_secrets_in_workflow_if_conditionals, files = {
+        ".github/workflows/renovate.yml": "steps:\n  - if: vars.APP_ID != ''\n",
     })
     asserts.eq(good.findings, ())
