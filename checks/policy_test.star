@@ -104,14 +104,14 @@ def test_semver_version_sync():
     asserts.eq(len(bad_drift.findings), 2)
 
     missing_one = testing.run(semver_version_sync, files = {
-        "pyproject.toml": 'version = "0.2.1"\n',
+        "pyproject.toml": 'version = "9.9.9"\n',
     })
     asserts.eq(missing_one.findings, ())
 
     good = testing.run(semver_version_sync, files = {
-        "pyproject.toml": 'version = "0.2.1"\n',
-        "src/shac_mcp/__init__.py": '__version__ = "0.2.1"\n',
-        "nix/shac-mcp.nix": '  version = "0.2.1";\n',
+        "pyproject.toml": 'version = "0.2.2"\n',
+        "src/shac_mcp/__init__.py": '__version__ = "0.2.2"\n',
+        "nix/shac-mcp.nix": '  version = "0.2.2";\n',
     })
     asserts.eq(good.findings, ())
 
