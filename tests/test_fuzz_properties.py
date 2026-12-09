@@ -12,7 +12,12 @@ from hypothesis import strategies as st
 
 from shac_mcp.author import CommandResult, validate_monotonic_authority
 from shac_mcp.cutover import validate_health_url
-from shac_mcp.server import dispatch_tool_call, parse_shac_output, serve_stdio
+from shac_mcp.server import (
+    _resolve_confined_path,
+    dispatch_tool_call,
+    parse_shac_output,
+    serve_stdio,
+)
 
 
 @seed(2026112901)
@@ -98,3 +103,15 @@ def test_fuzz_vars_override_never_injects_flags(vars_map: dict[str, str]) -> Non
         for arg in recorded[0][2:]:
             assert arg.startswith("--var=")
             assert "\n" not in arg and "\r" not in arg and "\x00" not in arg
+
+
+@seed(2026120801)
+@settings(database=None, max_examples=50, deadline=None)
+@given(raw_path=st.text(max_size=120))
+def test_fuzz_root_confinement_never_escapes(raw_path: str) -> None:
+    root = Path(".").resolve()
+    ok, resolved, err = _resolve_confined_path(raw_path, allowed_root=root, label="repo_dir")
+    assert isinstance(ok, bool)
+    assert isinstance(err, str)
+    if ok:
+        assert resolved.is_relative_to(root)
