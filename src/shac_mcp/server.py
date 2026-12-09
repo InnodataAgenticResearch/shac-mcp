@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
@@ -47,7 +48,9 @@ _FUNC_WITH_DOC_RE = re.compile(
 )
 _TEST_FN_RE = re.compile(r"^\s*def\s+(test_[A-Za-z0-9_]+)\s*\(", re.MULTILINE)
 _CHECK_STATUS_LINE_RE = re.compile(
-    r"^-\s+([A-Za-z0-9_./:-]+)\s+\((passed|success|failed|error|warning|notice)(?:\s+in\s+([^)]+))?\)"
+    r"^-\s+([A-Za-z0-9_./:-]+)\s+\("
+    r"(passed|success|failed|error|warning|notice|all good|\d+\s+findings?\s+to\s+fix)"
+    r"(?:\s+in\s+([^)]+))?\)"
 )
 _FINDING_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_.-]+)/(error|warning|notice)\]\s+(.*)$")
 _FINDING_LOCATION_RE = re.compile(
@@ -56,6 +59,11 @@ _FINDING_LOCATION_RE = re.compile(
     r":\s*(.*)$"
 )
 _VALID_LEVELS = frozenset({"notice", "warning", "error"})
+_SARIF_LEVEL_MAP: dict[str, str] = {
+    "note": "notice",
+    "warning": "warning",
+    "error": "error",
+}
 _VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
@@ -99,6 +107,13 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "boolean",
                     "description": (
                         "Pass --no-untracked to ignore untracked scratch files in git checkouts."
+                    ),
+                },
+                "diff_base": {
+                    "type": "string",
+                    "description": (
+                        "Optional git revision passed as --diff-base=<rev> instead of "
+                        "auto-detected upstream."
                     ),
                 },
                 "fail_level": {
@@ -158,6 +173,13 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "no_untracked": {
                     "type": "boolean",
                     "description": "Pass --no-untracked to ignore untracked files.",
+                },
+                "diff_base": {
+                    "type": "string",
+                    "description": (
+                        "Optional git revision passed as --diff-base=<rev> instead of "
+                        "auto-detected upstream."
+                    ),
                 },
                 "fail_level": {
                     "type": "string",
@@ -364,10 +386,17 @@ def parse_shac_output(raw_output: str) -> tuple[list[dict[str, Any]], list[dict[
         line = raw_line.strip()
         m_status = _CHECK_STATUS_LINE_RE.match(line)
         if m_status:
+            raw_status = m_status.group(2)
+            if raw_status == "all good":
+                norm_status = "success"
+            elif raw_status.endswith("to fix"):
+                norm_status = "fixed"
+            else:
+                norm_status = raw_status
             checks.append(
                 {
                     "name": m_status.group(1),
-                    "status": m_status.group(2),
+                    "status": norm_status,
                     "duration": m_status.group(3) or "",
                 }
             )
@@ -399,6 +428,123 @@ def parse_shac_output(raw_output: str) -> tuple[list[dict[str, Any]], list[dict[
                 }
             )
     return checks, findings
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _as_nonneg_int(value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
+def _format_duration_nanos(nanos: int) -> str:
+    if nanos <= 0:
+        return "0s"
+    if nanos >= 1_000_000:
+        return f"{round(nanos / 1_000_000)}ms"
+    return f"{max(1, round(nanos / 1_000))}µs"
+
+
+def parse_sarif_findings(raw_sarif: str) -> list[dict[str, Any]]:
+    """Parse `shac check` / `shac fix` `--json-output` SARIF v2.1.0 into finding dicts."""
+    try:
+        doc = json.loads(raw_sarif)
+    except json.JSONDecodeError:
+        return []
+    findings: list[dict[str, Any]] = []
+    for run_item in _as_list(_as_dict(doc).get("runs")):
+        run = _as_dict(run_item)
+        driver = _as_dict(_as_dict(run.get("tool")).get("driver"))
+        check_name = str(driver.get("name") or "")
+        for res_item in _as_list(run.get("results")):
+            res = _as_dict(res_item)
+            if not res:
+                continue
+            raw_level = str(res.get("level") or "error")
+            level = _SARIF_LEVEL_MAP.get(raw_level, "error")
+            message = str(_as_dict(res.get("message")).get("text") or "")
+            locations = _as_list(res.get("locations"))
+            first_loc = _as_dict(locations[0]) if locations else {}
+            phys = _as_dict(first_loc.get("physicalLocation"))
+            filepath = str(_as_dict(phys.get("artifactLocation")).get("uri") or "")
+            region = _as_dict(phys.get("region"))
+            line_num = _as_nonneg_int(region.get("startLine"))
+            col_num = _as_nonneg_int(region.get("startColumn"))
+            end_line = _as_nonneg_int(region.get("endLine"))
+            end_col = _as_nonneg_int(region.get("endColumn"))
+            replacements: list[str] = []
+            for fix_item in _as_list(res.get("fixes")):
+                for change_item in _as_list(_as_dict(fix_item).get("artifactChanges")):
+                    for repl_item in _as_list(_as_dict(change_item).get("replacements")):
+                        text = _as_dict(_as_dict(repl_item).get("insertedContent")).get("text")
+                        if isinstance(text, str):
+                            replacements.append(text)
+            entry: dict[str, Any] = {
+                "check": check_name,
+                "level": level,
+                "filepath": filepath,
+                "line": line_num,
+                "col": col_num,
+                "message": message,
+            }
+            if end_line > 0:
+                entry["end_line"] = end_line
+            if end_col > 0:
+                entry["end_col"] = end_col
+            if replacements:
+                entry["replacements"] = replacements
+            findings.append(entry)
+    return findings
+
+
+def parse_test_json(raw_json: str) -> list[dict[str, Any]]:
+    """Parse `shac test --json-output` results into structured test summaries."""
+    try:
+        items = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    summaries: list[dict[str, Any]] = []
+    for raw_item in items:
+        item = _as_dict(raw_item)
+        if not item:
+            continue
+        raw_name = str(item.get("name") or "")
+        file_val = str(item.get("file") or "")
+        full_name = (
+            f"{file_val}:{raw_name}"
+            if file_val and raw_name and not raw_name.startswith(f"{file_val}:")
+            else (raw_name or file_val)
+        )
+        nanos = _as_nonneg_int(item.get("duration_nanos"))
+        raw_status = str(item.get("status") or "").upper()
+        status = "passed" if raw_status == "PASS" else "failed"
+        entry: dict[str, Any] = {
+            "name": full_name,
+            "file": file_val,
+            "status": status,
+            "duration": _format_duration_nanos(nanos),
+            "duration_nanos": nanos,
+        }
+        error_msg = str(item.get("error") or "")
+        if error_msg:
+            entry["error"] = error_msg
+        backtrace = str(item.get("backtrace") or "")
+        if backtrace:
+            entry["backtrace"] = backtrace
+        prints = [p for p in _as_list(item.get("prints")) if isinstance(p, str)]
+        if prints:
+            entry["prints"] = prints
+        summaries.append(entry)
+    return summaries
 
 
 def _validate_filter_patterns(
@@ -478,13 +624,33 @@ def _validate_vars_map(
     return True, flags, "ok"
 
 
+def _validate_diff_base(diff_base: str) -> tuple[bool, str, str]:
+    """Validate `--diff-base` git revision against CLI flag or control-character injection."""
+    if not diff_base:
+        return True, "", "ok"
+    if diff_base.startswith("-") or any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in diff_base
+    ):
+        return (
+            False,
+            "",
+            (
+                f"Invalid diff_base '{diff_base}': "
+                "must be a single git revision without whitespace, control chars, or leading '-'."
+            ),
+        )
+    return True, diff_base, "ok"
+
+
 def _build_shac_command(
     *,
     shac_bin: str,
     subcommand: str,
     repo_root: Path,
+    json_output: Path,
     all_files: bool = False,
     no_untracked: bool = False,
+    diff_base: str = "",
     fail_level: str = "",
     fix_level: str = "",
     exit_zero: bool = False,
@@ -506,6 +672,9 @@ def _build_shac_command(
             [],
             f"Invalid fix_level '{fix_level}': expected one of notice, warning, error.",
         )
+    diff_ok, clean_diff_base, diff_err = _validate_diff_base(diff_base)
+    if not diff_ok:
+        return False, [], diff_err
     only_ok, clean_only, only_err = _validate_filter_patterns(only, label="only")
     if not only_ok:
         return False, [], only_err
@@ -519,11 +688,13 @@ def _build_shac_command(
     if not paths_ok:
         return False, [], paths_err
 
-    cmd = [shac_bin, subcommand]
+    cmd = [shac_bin, subcommand, f"--json-output={json_output}"]
     if all_files:
         cmd.append("--all")
     if no_untracked:
         cmd.append("--no-untracked")
+    if clean_diff_base:
+        cmd.append(f"--diff-base={clean_diff_base}")
     if fail_level:
         cmd.append(f"--fail-level={fail_level}")
     if fix_level:
@@ -544,6 +715,7 @@ def run_shac_check(
     *,
     all_files: bool = False,
     no_untracked: bool = False,
+    diff_base: str = "",
     fail_level: str = "",
     only: Sequence[str] = (),
     skip: Sequence[str] = (),
@@ -554,36 +726,53 @@ def run_shac_check(
 ) -> dict[str, Any]:
     """Run `shac check` (and optionally `shac test`) and return structured diagnostics."""
     active_shac = shac_bin or resolve_shac_bin()
-    cmd_ok, check_cmd, cmd_err = _build_shac_command(
-        shac_bin=active_shac,
-        subcommand="check",
-        repo_root=repo_root,
-        all_files=all_files,
-        no_untracked=no_untracked,
-        fail_level=fail_level,
-        only=only,
-        skip=skip,
-        paths=paths,
-        vars=vars,
-    )
-    if not cmd_ok:
-        return {"ok": False, "error": cmd_err}
+    with tempfile.TemporaryDirectory(prefix="shac-mcp-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        sarif_path = tmp_root / "check.sarif"
+        cmd_ok, check_cmd, cmd_err = _build_shac_command(
+            shac_bin=active_shac,
+            subcommand="check",
+            repo_root=repo_root,
+            json_output=sarif_path,
+            all_files=all_files,
+            no_untracked=no_untracked,
+            diff_base=diff_base,
+            fail_level=fail_level,
+            only=only,
+            skip=skip,
+            paths=paths,
+            vars=vars,
+        )
+        if not cmd_ok:
+            return {"ok": False, "error": cmd_err}
 
-    check_res = runner(check_cmd, repo_root)
-    combined_check = f"{check_res.stdout}\n{check_res.stderr}"
-    checks, findings = parse_shac_output(combined_check)
+        check_res = runner(check_cmd, repo_root)
+        combined_check = f"{check_res.stdout}\n{check_res.stderr}"
+        checks, text_findings = parse_shac_output(combined_check)
+        findings = (
+            parse_sarif_findings(sarif_path.read_text(encoding="utf-8"))
+            if sarif_path.is_file()
+            else text_findings
+        )
 
-    tests_ok = True
-    test_summaries: list[dict[str, Any]] = []
-    stderr_parts: list[str] = []
-    if check_res.stderr.strip():
-        stderr_parts.append(check_res.stderr.strip())
-    if run_tests:
-        test_res = runner([active_shac, "test"], repo_root)
-        tests_ok = test_res.returncode == 0
-        test_summaries, _ = parse_shac_output(f"{test_res.stdout}\n{test_res.stderr}")
-        if test_res.stderr.strip():
-            stderr_parts.append(test_res.stderr.strip())
+        tests_ok = True
+        test_summaries: list[dict[str, Any]] = []
+        stderr_parts: list[str] = []
+        if check_res.stderr.strip():
+            stderr_parts.append(check_res.stderr.strip())
+        if run_tests:
+            test_json_path = tmp_root / "test.json"
+            test_res = runner(
+                [active_shac, "test", f"--json-output={test_json_path}"],
+                repo_root,
+            )
+            tests_ok = test_res.returncode == 0
+            if test_json_path.is_file():
+                test_summaries = parse_test_json(test_json_path.read_text(encoding="utf-8"))
+            else:
+                test_summaries, _ = parse_shac_output(f"{test_res.stdout}\n{test_res.stderr}")
+            if test_res.stderr.strip():
+                stderr_parts.append(test_res.stderr.strip())
 
     ok = (check_res.returncode == 0) and tests_ok
     return {
@@ -603,6 +792,7 @@ def run_shac_fix(
     *,
     all_files: bool = False,
     no_untracked: bool = False,
+    diff_base: str = "",
     fail_level: str = "",
     fix_level: str = "",
     exit_zero: bool = False,
@@ -614,25 +804,34 @@ def run_shac_fix(
 ) -> dict[str, Any]:
     """Run converged `shac fix` (formatters + fixers) and capture diagnostics + `git diff`."""
     active_shac = shac_bin or resolve_shac_bin()
-    cmd_ok, fix_cmd, cmd_err = _build_shac_command(
-        shac_bin=active_shac,
-        subcommand="fix",
-        repo_root=repo_root,
-        all_files=all_files,
-        no_untracked=no_untracked,
-        fail_level=fail_level,
-        fix_level=fix_level,
-        exit_zero=exit_zero,
-        only=only,
-        skip=skip,
-        paths=paths,
-        vars=vars,
-    )
-    if not cmd_ok:
-        return {"ok": False, "error": cmd_err}
+    with tempfile.TemporaryDirectory(prefix="shac-mcp-") as tmp_dir:
+        sarif_path = Path(tmp_dir) / "fix.sarif"
+        cmd_ok, fix_cmd, cmd_err = _build_shac_command(
+            shac_bin=active_shac,
+            subcommand="fix",
+            repo_root=repo_root,
+            json_output=sarif_path,
+            all_files=all_files,
+            no_untracked=no_untracked,
+            diff_base=diff_base,
+            fail_level=fail_level,
+            fix_level=fix_level,
+            exit_zero=exit_zero,
+            only=only,
+            skip=skip,
+            paths=paths,
+            vars=vars,
+        )
+        if not cmd_ok:
+            return {"ok": False, "error": cmd_err}
 
-    fix_res = runner(fix_cmd, repo_root)
-    checks, findings = parse_shac_output(f"{fix_res.stdout}\n{fix_res.stderr}")
+        fix_res = runner(fix_cmd, repo_root)
+        checks, text_findings = parse_shac_output(f"{fix_res.stdout}\n{fix_res.stderr}")
+        findings = (
+            parse_sarif_findings(sarif_path.read_text(encoding="utf-8"))
+            if sarif_path.is_file()
+            else text_findings
+        )
     diff_res = runner(["git", "diff", "--stat"], repo_root)
     return {
         "ok": fix_res.returncode == 0,
@@ -682,6 +881,9 @@ def _extract_str_dict_arg(arguments: dict[str, Any], key: str) -> tuple[bool, di
 
 
 def _parse_common_cli_args(arguments: dict[str, Any]) -> tuple[bool, dict[str, Any], str]:
+    diff_ok, diff_base, diff_err = _extract_str_arg(arguments, "diff_base")
+    if not diff_ok:
+        return False, {}, diff_err
     lvl_ok, fail_level, lvl_err = _extract_str_arg(arguments, "fail_level")
     if not lvl_ok:
         return False, {}, lvl_err
@@ -702,6 +904,7 @@ def _parse_common_cli_args(arguments: dict[str, Any]) -> tuple[bool, dict[str, A
         {
             "all_files": bool(arguments.get("all_files", False)),
             "no_untracked": bool(arguments.get("no_untracked", False)),
+            "diff_base": diff_base,
             "fail_level": fail_level,
             "only": only_list,
             "skip": skip_list,
