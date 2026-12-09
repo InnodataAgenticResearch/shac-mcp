@@ -4,9 +4,12 @@ load(
     "//checks/policy.star",
     "automated_pr_blast_radius",
     "gate_integrity_invariants",
+    "no_heap_limit_bandaids",
     "no_hermes_md",
     "no_secrets_in_workflow_if_conditionals",
+    "no_secrets_or_env_files",
     "no_shell_true",
+    "no_tracked_beads",
     "no_unexplained_pragma_or_disable",
     "no_unittest_mock_in_tests",
     "no_unpinned_github_actions",
@@ -181,3 +184,38 @@ def test_no_secrets_in_workflow_if_conditionals():
         ".github/workflows/renovate.yml": "steps:\n  - if: vars.APP_ID != ''\n",
     })
     asserts.eq(good.findings, ())
+
+def test_no_secrets_or_env_files():
+    bad = testing.run(no_secrets_or_env_files, files = {
+        ".env": "SECRET=1\n",
+        "auth.json": "{}\n",
+        "keys/id_ed25519": "priv\n",
+        "tls/server.pem": "cert\n",
+        "tls/private.key": "key\n",
+        "README.md": "ok\n",
+    })
+    asserts.eq(
+        sorted([f.filepath for f in bad.findings]),
+        [".env", "auth.json", "keys/id_ed25519", "tls/private.key", "tls/server.pem"],
+    )
+
+def test_no_tracked_beads():
+    bad = testing.run(no_tracked_beads, files = {
+        ".beads/issues.jsonl": "{}\n",
+        ".beads.lock": "",
+        "README.md": "ok\n",
+    })
+    asserts.eq(
+        sorted([f.filepath for f in bad.findings]),
+        [".beads.lock", ".beads/issues.jsonl"],
+    )
+
+def test_no_heap_limit_bandaids():
+    flag = "--max-old-" + "space-size=8192"
+    res = testing.run(no_heap_limit_bandaids, files = {
+        "scripts/build.sh": "NODE_OPTIONS=" + flag + " npm run build\n",
+        "README.md": "Never use " + flag + "\n",
+        "examples/starter/checks/policy.star": flag + "\n",
+        "docs/assets/demo.gif": flag + "\n",
+    })
+    asserts.eq([(f.filepath, f.line) for f in res.findings], [("scripts/build.sh", 1)])

@@ -206,6 +206,73 @@ def gate_integrity_invariants(ctx):
                 message = "Trivy security gate in .github/workflows/ci.yml must preserve `exit-code: \"1\"`.",
             )
 
+_FORBIDDEN_SECRET_FILES = {
+    ".env": True,
+    "id_ed25519": True,
+    "id_rsa": True,
+    "authorized_keys": True,
+    "auth.json": True,
+}
+
+_BINARY_SKIP_SUFFIXES = (
+    ".gif",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".ico",
+    ".webp",
+    ".pdf",
+    ".woff",
+    ".woff2",
+)
+
+def no_secrets_or_env_files(ctx):
+    """Ensure no live secrets, private keys, or .env files are tracked in git."""
+    for path in ctx.scm.all_files(include_symlinks = True):
+        base = path.rpartition("/")[2]
+        if base in _FORBIDDEN_SECRET_FILES or path.endswith(".pem") or path.endswith(".key"):
+            ctx.emit.finding(
+                level = "error",
+                filepath = path,
+                message = "Forbidden secret or credential file '%s' must never be tracked in git." % path,
+            )
+
+def no_tracked_beads(ctx):
+    """Local beads issue databases (.beads/) must never be committed."""
+    for path in ctx.scm.all_files(include_symlinks = True):
+        if path.startswith(".beads/") or path.startswith(".beads."):
+            ctx.emit.finding(
+                level = "error",
+                filepath = path,
+                message = "Local beads directory or file '%s' must not be committed." % path,
+            )
+
+def _is_binary_asset(path):
+    for suffix in _BINARY_SKIP_SUFFIXES:
+        if path.endswith(suffix):
+            return True
+    return False
+
+def no_heap_limit_bandaids(ctx):
+    """Forbid `--max-old-space-size` memory-leak workarounds in code or configs."""
+    for path in ctx.scm.all_files(include_symlinks = True):
+        if (
+            path.endswith(".md") or
+            path.startswith("checks/") or
+            path.startswith("examples/") or
+            _is_binary_asset(path)
+        ):
+            continue
+        lines = str(ctx.io.read_file(path)).splitlines()
+        for idx, line in enumerate(lines, 1):
+            if ctx.re.match(r".*--max-old-space-size\b.*", line):
+                ctx.emit.finding(
+                    level = "error",
+                    filepath = path,
+                    line = idx,
+                    message = "Do not inflate V8 heap limits with --max-old-space-size; fix the underlying memory leak.",
+                )
+
 def no_secrets_in_workflow_if_conditionals(ctx):
     """Forbid `secrets.*` inside GitHub Actions `if:` expressions (rejected at workflow parse time)."""
     for path in ctx.scm.affected_files():
@@ -228,6 +295,9 @@ def register_policy_checks():
     shac.register_check(no_shell_true)
     shac.register_check(spdx_license_headers)
     shac.register_check(no_hermes_md)
+    shac.register_check(no_secrets_or_env_files)
+    shac.register_check(no_tracked_beads)
+    shac.register_check(no_heap_limit_bandaids)
     shac.register_check(semver_version_sync)
     shac.register_check(automated_pr_blast_radius)
     shac.register_check(gate_integrity_invariants)
