@@ -1,4 +1,4 @@
-min_shac_version: "0.1.64"
+min_shac_version: "0.1.67"
 allow_network: false
 ignore: [
   "/examples/starter/"

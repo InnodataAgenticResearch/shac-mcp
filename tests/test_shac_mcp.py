@@ -1196,7 +1196,8 @@ def test_shac_0_1_64_check_and_fix_cli_options_and_validation(tmp_path: Path) ->
     )
     assert err_c is True
     assert check_payload["ok"] is False
-    assert recorded[0] == [
+    assert recorded[0][2].startswith("--json-output=")
+    assert [recorded[0][0], recorded[0][1], *recorded[0][3:]] == [
         "shac",
         "check",
         "--all",
@@ -1231,7 +1232,8 @@ def test_shac_0_1_64_check_and_fix_cli_options_and_validation(tmp_path: Path) ->
     )
     assert err_f is False
     assert fix_payload["ok"] is True
-    assert recorded[0] == [
+    assert recorded[0][2].startswith("--json-output=")
+    assert [recorded[0][0], recorded[0][1], *recorded[0][3:]] == [
         "shac",
         "fix",
         "--all",
@@ -1320,9 +1322,9 @@ def test_author_rejects_removed_new_lines_api_and_version_sync(tmp_path: Path) -
     assert not ok and "affected_lines" in msg
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert __version__ == "0.2.1"
-    assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.1";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
+    assert __version__ == "0.2.2"
+    assert 'version = "0.2.2"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.2.2";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
 
 
 def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None:
@@ -1345,7 +1347,8 @@ def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None
         shac_bin="shac",
     )
     assert not err_c and check_res["ok"] is True
-    assert recorded[0] == [
+    assert recorded[0][2].startswith("--json-output=")
+    assert [recorded[0][0], recorded[0][1], *recorded[0][3:]] == [
         "shac",
         "check",
         "--all",
@@ -1364,7 +1367,12 @@ def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None
         shac_bin="shac",
     )
     assert not err_f and fix_res["ok"] is True
-    assert recorded[0] == ["shac", "fix", "--var=automated_pr=true"]
+    assert recorded[0][2].startswith("--json-output=")
+    assert [recorded[0][0], recorded[0][1], *recorded[0][3:]] == [
+        "shac",
+        "fix",
+        "--var=automated_pr=true",
+    ]
 
     def fail_runner(cmd: list[str], cwd: Path) -> CommandResult:
         raise AssertionError(f"Subprocess should not run on invalid vars: {cmd}")
@@ -1740,3 +1748,248 @@ def test_subprocess_runner_devnull_timeout_and_errors(tmp_path: Path) -> None:
     assert callable(make_command_runner(timeout=10.0))
     with pytest.raises(ValueError, match="command_timeout"):
         make_command_runner(timeout=0)
+
+
+def test_shac_0_1_67_sarif_test_json_diff_base_and_fix_statuses(tmp_path: Path) -> None:
+    from shac_mcp.server import parse_sarif_findings, parse_test_json
+
+    _seed_sample_repo(tmp_path)
+
+    # 1. CL 1926513 shac fix completion lines in parse_shac_output
+    fix_checks, _ = parse_shac_output(
+        "- ruff_fmt (all good in 12ms)\n"
+        "- import_sort (1 finding to fix in 45ms)\n"
+        "- trailing_ws (2 findings to fix in 120ms)\n"
+    )
+    assert fix_checks == [
+        {"name": "ruff_fmt", "status": "success", "duration": "12ms"},
+        {"name": "import_sort", "status": "fixed", "duration": "45ms"},
+        {"name": "trailing_ws", "status": "fixed", "duration": "120ms"},
+    ]
+
+    # 2. Direct unit tests for parse_sarif_findings (multi-line, spans, fixes, edge cases)
+    assert parse_sarif_findings("{not-valid-json") == []
+    assert parse_sarif_findings("[]") == []
+    assert parse_sarif_findings('{"version": "2.1.0"}') == []
+
+    sarif_doc = json.dumps(
+        {
+            "version": "2.1.0",
+            "runs": [
+                "not-a-dict",
+                {
+                    "tool": {"driver": {"name": "policy_rule"}},
+                    "results": [
+                        {},
+                        {
+                            "level": "note",
+                            "message": {"text": "Line 1\nLine 2 detail"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": "src/app.py"},
+                                        "region": {
+                                            "startLine": 10,
+                                            "startColumn": 2,
+                                            "endLine": 12,
+                                            "endColumn": 8,
+                                        },
+                                    }
+                                }
+                            ],
+                            "fixes": [
+                                {
+                                    "artifactChanges": [
+                                        {
+                                            "replacements": [
+                                                {"insertedContent": {"text": "fixed_call()\n"}},
+                                                {"insertedContent": {"text": 123}},
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ],
+                        },
+                        {
+                            "level": "unknown_lvl",
+                            "message": {"text": "Check crashed\n\nTraceback..."},
+                            "locations": [],
+                        },
+                    ],
+                },
+            ],
+        }
+    )
+    parsed_sarif = parse_sarif_findings(sarif_doc)
+    assert parsed_sarif == [
+        {
+            "check": "policy_rule",
+            "level": "notice",
+            "filepath": "src/app.py",
+            "line": 10,
+            "col": 2,
+            "end_line": 12,
+            "end_col": 8,
+            "message": "Line 1\nLine 2 detail",
+            "replacements": ["fixed_call()\n"],
+        },
+        {
+            "check": "policy_rule",
+            "level": "error",
+            "filepath": "",
+            "line": 0,
+            "col": 0,
+            "message": "Check crashed\n\nTraceback...",
+        },
+    ]
+
+    # 3. Direct unit tests for parse_test_json (PASS/FAIL, durations, prints, edge cases)
+    assert parse_test_json("{bad-json") == []
+    assert parse_test_json('{"not": "a-list"}') == []
+
+    test_json_doc = json.dumps(
+        [
+            "skip-non-dict",
+            {
+                "name": "test_fast",
+                "file": "checks/policy_test.star",
+                "duration_nanos": 0,
+                "status": "PASS",
+            },
+            {
+                "name": "checks/policy_test.star:test_micro",
+                "file": "checks/policy_test.star",
+                "duration_nanos": 42_000,
+                "status": "PASS",
+                "prints": ["debug trace", 99],
+            },
+            {
+                "name": "",
+                "file": "checks/other_test.star",
+                "duration_nanos": 3_400_000,
+                "status": "FAIL",
+                "error": "expectation mismatch",
+                "backtrace": "checks/other_test.star:14: in test_fail",
+            },
+        ]
+    )
+    assert parse_test_json(test_json_doc) == [
+        {
+            "name": "checks/policy_test.star:test_fast",
+            "file": "checks/policy_test.star",
+            "status": "passed",
+            "duration": "0s",
+            "duration_nanos": 0,
+        },
+        {
+            "name": "checks/policy_test.star:test_micro",
+            "file": "checks/policy_test.star",
+            "status": "passed",
+            "duration": "42µs",
+            "duration_nanos": 42_000,
+            "prints": ["debug trace"],
+        },
+        {
+            "name": "checks/other_test.star",
+            "file": "checks/other_test.star",
+            "status": "failed",
+            "duration": "3ms",
+            "duration_nanos": 3_400_000,
+            "error": "expectation mismatch",
+            "backtrace": "checks/other_test.star:14: in test_fail",
+        },
+    ]
+
+    # 4. End-to-end dispatch_tool_call with --diff-base and real --json-output files
+    recorded_cmds: list[list[str]] = []
+
+    def json_writing_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        recorded_cmds.append(cmd)
+        json_flags = [arg for arg in cmd if arg.startswith("--json-output=")]
+        if cmd[1] == "check":
+            out_path = Path(json_flags[0].split("=", 1)[1])
+            out_path.write_text(sarif_doc, encoding="utf-8")
+            return CommandResult(1, "- policy_rule (failed in 4ms)\n", "")
+        if cmd[1] == "test":
+            out_path = Path(json_flags[0].split("=", 1)[1])
+            out_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "test_ok",
+                            "file": "checks/policy_test.star",
+                            "duration_nanos": 1_200_000,
+                            "status": "PASS",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            return CommandResult(0, "- checks/policy_test.star:test_ok (passed in 1ms)\n", "")
+        if cmd[1] == "fix":
+            out_path = Path(json_flags[0].split("=", 1)[1])
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "version": "2.1.0",
+                        "runs": [
+                            {
+                                "tool": {"driver": {"name": "unfixable"}},
+                                "results": [
+                                    {
+                                        "level": "warning",
+                                        "message": {"text": "Still needs manual edit"},
+                                        "locations": [
+                                            {
+                                                "physicalLocation": {
+                                                    "artifactLocation": {"uri": "shac.star"},
+                                                    "region": {"startLine": 3},
+                                                }
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return CommandResult(0, "- fmt_star (1 finding to fix in 2ms)\n", "")
+        return CommandResult(0, " shac.star | 2 +-\n", "")
+
+    err_chk, chk_data = dispatch_tool_call(
+        "shac_check",
+        {"repo_dir": str(tmp_path), "diff_base": "origin/main", "run_tests": True},
+        json_writing_runner,
+        shac_bin="shac",
+    )
+    assert err_chk is True
+    assert "--diff-base=origin/main" in recorded_cmds[0]
+    assert chk_data["findings"][0]["message"] == "Line 1\nLine 2 detail"
+    assert chk_data["tests"][0]["duration"] == "1ms"
+
+    recorded_cmds.clear()
+    err_fx, fx_data = dispatch_tool_call(
+        "shac_fix",
+        {"repo_dir": str(tmp_path), "diff_base": "HEAD~1"},
+        json_writing_runner,
+        shac_bin="shac",
+    )
+    assert err_fx is False
+    assert "--diff-base=HEAD~1" in recorded_cmds[0]
+    assert fx_data["checks"] == [{"name": "fmt_star", "status": "fixed", "duration": "2ms"}]
+    assert fx_data["findings"][0]["message"] == "Still needs manual edit"
+
+    # 5. Reject invalid diff_base values without invoking subprocesses
+    def fail_if_called(cmd: list[str], cwd: Path) -> CommandResult:
+        raise AssertionError(f"Unexpected subprocess call: {cmd}")
+
+    for bad_diff_base in (123, "--all", "-C", "HEAD main", "HEAD\nmain", "HEAD\x00", "HEAD\x7f"):
+        is_err, err_payload = dispatch_tool_call(
+            "shac_check",
+            {"repo_dir": str(tmp_path), "diff_base": bad_diff_base},
+            fail_if_called,
+            shac_bin="shac",
+        )
+        assert is_err and err_payload["ok"] is False and "diff_base" in err_payload["error"]

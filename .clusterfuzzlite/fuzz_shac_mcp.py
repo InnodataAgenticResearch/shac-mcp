@@ -12,7 +12,13 @@ import atheris
 with atheris.instrument_imports():
     from shac_mcp.author import CommandResult, validate_monotonic_authority
     from shac_mcp.cutover import validate_health_url
-    from shac_mcp.server import dispatch_tool_call, parse_shac_output, serve_stdio
+    from shac_mcp.server import (
+        dispatch_tool_call,
+        parse_sarif_findings,
+        parse_shac_output,
+        parse_test_json,
+        serve_stdio,
+    )
 
 
 def _noop_runner(cmd: list[str], cwd: Path) -> CommandResult:
@@ -23,6 +29,8 @@ def TestOneInput(data: bytes) -> None:
     fdp = atheris.FuzzedDataProvider(data)
     text = fdp.ConsumeUnicodeNoSurrogates(256)
     parse_shac_output(text)
+    parse_sarif_findings(text)
+    parse_test_json(text)
     validate_health_url(text)
     validate_monotonic_authority(
         repo_root=Path("."),
@@ -34,6 +42,7 @@ def TestOneInput(data: bytes) -> None:
     dispatch_tool_call(
         "shac_check",
         {
+            "diff_base": fdp.ConsumeUnicodeNoSurrogates(24),
             "fail_level": fdp.ConsumeUnicodeNoSurrogates(16),
             "only": [fdp.ConsumeUnicodeNoSurrogates(24)],
             "paths": [fdp.ConsumeUnicodeNoSurrogates(32)],
