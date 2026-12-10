@@ -25,17 +25,17 @@
     "shac-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796080730,
-        "narHash": "sha256-0FgvPnCl7lgrOOrz/mCuMHw/NkWBZVWD+4j5BoEAdWg=",
+        "lastModified": 1796664103,
+        "narHash": "sha256-SV/TApsX6xB6pwMn1hn9a3AHkgb1KR6p4YyisWlVDxQ=",
         "owner": "shac-project",
         "repo": "shac",
-        "rev": "7cd3f482a04f0fa6c4432f00ca495b2cc4fb288e",
+        "rev": "af4363d72836caa218a5f9d1412bf8eb8d253877",
         "type": "github"
       },
       "original": {
         "owner": "shac-project",
         "repo": "shac",
-        "rev": "7cd3f482a04f0fa6c4432f00ca495b2cc4fb288e",
+        "rev": "af4363d72836caa218a5f9d1412bf8eb8d253877",
         "type": "github"
       }
     }

@@ -12,7 +12,14 @@ from hypothesis import strategies as st
 
 from shac_mcp.author import CommandResult, validate_monotonic_authority
 from shac_mcp.cutover import validate_health_url
-from shac_mcp.server import dispatch_tool_call, parse_shac_output, serve_stdio
+from shac_mcp.server import (
+    _resolve_confined_path,
+    dispatch_tool_call,
+    parse_sarif_findings,
+    parse_shac_output,
+    parse_test_json,
+    serve_stdio,
+)
 
 
 @seed(2026112901)
@@ -95,6 +102,48 @@ def test_fuzz_vars_override_never_injects_flags(vars_map: dict[str, str]) -> Non
     )
     if not is_err:
         assert res["ok"] is True
-        for arg in recorded[0][2:]:
+        assert recorded[0][2].startswith("--json-output=")
+        for arg in recorded[0][3:]:
             assert arg.startswith("--var=")
             assert "\n" not in arg and "\r" not in arg and "\x00" not in arg
+
+
+@seed(2026120802)
+@settings(database=None, max_examples=50, deadline=None)
+@given(raw=st.text(max_size=400), diff_base=st.text(max_size=48))
+def test_fuzz_sarif_test_json_and_diff_base_invariants(raw: str, diff_base: str) -> None:
+    assert isinstance(parse_sarif_findings(raw), list)
+    assert isinstance(parse_test_json(raw), list)
+
+    recorded: list[list[str]] = []
+
+    def capture(cmd: list[str], cwd: Path) -> CommandResult:
+        recorded.append(cmd)
+        return CommandResult(0, "", "")
+
+    is_err, res = dispatch_tool_call(
+        "shac_check",
+        {"run_tests": False, "diff_base": diff_base},
+        capture,
+        shac_bin="shac",
+    )
+    if not is_err:
+        assert res["ok"] is True
+        assert recorded[0][2].startswith("--json-output=")
+        for arg in recorded[0][3:]:
+            assert arg.startswith("--diff-base=")
+            val = arg.split("=", 1)[1]
+            assert not val.startswith("-")
+            assert not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in val)
+
+
+@seed(2026120801)
+@settings(database=None, max_examples=50, deadline=None)
+@given(raw_path=st.text(max_size=120))
+def test_fuzz_root_confinement_never_escapes(raw_path: str) -> None:
+    root = Path(".").resolve()
+    ok, resolved, err = _resolve_confined_path(raw_path, allowed_root=root, label="repo_dir")
+    assert isinstance(ok, bool)
+    assert isinstance(err, str)
+    if ok:
+        assert resolved.is_relative_to(root)

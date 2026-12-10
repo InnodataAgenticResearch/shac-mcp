@@ -8,6 +8,8 @@ import io
 import json
 from pathlib import Path
 
+import pytest
+
 from shac_mcp import __version__
 from shac_mcp.author import (
     CommandResult,
@@ -749,7 +751,7 @@ def test_mcp_server_dispatch_and_stdio_protocol(tmp_path: Path) -> None:
     stdin_buf = io.StringIO(requests + "\n")
     stdout_buf = io.StringIO()
     rc = server_main(
-        ["--shac-bin", "shac"],
+        ["--shac-bin", "shac", "--root", str(tmp_path)],
         stdin=stdin_buf,
         stdout=stdout_buf,
         runner=fake_runner,
@@ -1194,7 +1196,8 @@ def test_shac_0_1_64_check_and_fix_cli_options_and_validation(tmp_path: Path) ->
     )
     assert err_c is True
     assert check_payload["ok"] is False
-    assert recorded[0] == [
+    assert recorded[0][2].startswith("--json-output=")
+    assert [recorded[0][0], recorded[0][1], *recorded[0][3:]] == [
         "shac",
         "check",
         "--all",
@@ -1229,7 +1232,8 @@ def test_shac_0_1_64_check_and_fix_cli_options_and_validation(tmp_path: Path) ->
     )
     assert err_f is False
     assert fix_payload["ok"] is True
-    assert recorded[0] == [
+    assert recorded[0][2].startswith("--json-output=")
+    assert [recorded[0][0], recorded[0][1], *recorded[0][3:]] == [
         "shac",
         "fix",
         "--all",
@@ -1318,9 +1322,9 @@ def test_author_rejects_removed_new_lines_api_and_version_sync(tmp_path: Path) -
     assert not ok and "affected_lines" in msg
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert __version__ == "0.2.1"
-    assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.1";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
+    assert __version__ == "0.2.2"
+    assert 'version = "0.2.2"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.2.2";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
 
 
 def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None:
@@ -1343,7 +1347,8 @@ def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None
         shac_bin="shac",
     )
     assert not err_c and check_res["ok"] is True
-    assert recorded[0] == [
+    assert recorded[0][2].startswith("--json-output=")
+    assert [recorded[0][0], recorded[0][1], *recorded[0][3:]] == [
         "shac",
         "check",
         "--all",
@@ -1362,7 +1367,12 @@ def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None
         shac_bin="shac",
     )
     assert not err_f and fix_res["ok"] is True
-    assert recorded[0] == ["shac", "fix", "--var=automated_pr=true"]
+    assert recorded[0][2].startswith("--json-output=")
+    assert [recorded[0][0], recorded[0][1], *recorded[0][3:]] == [
+        "shac",
+        "fix",
+        "--var=automated_pr=true",
+    ]
 
     def fail_runner(cmd: list[str], cwd: Path) -> CommandResult:
         raise AssertionError(f"Subprocess should not run on invalid vars: {cmd}")
@@ -1385,3 +1395,601 @@ def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None
             shac_bin="shac",
         )
         assert is_err and payload["ok"] is False and "vars" in payload["error"]
+
+
+def test_author_ast_exec_network_and_getattr_guards(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+
+    exec_offline = (
+        "def run_tool_check(ctx):\n"
+        '    res = ctx.os.exec(["echo", "ok"]).wait()\n'
+        "    if res.retcode != 0:\n"
+        '        ctx.emit.finding(level = "error", message = "failed")\n'
+    )
+    exec_explicit_false = (
+        "def run_tool_false(ctx):\n"
+        '    res = ctx.os.exec(["echo", "ok"], allow_network = False).wait()\n'
+        "    if res.retcode != 0:\n"
+        '        ctx.emit.finding(level = "error", message = "failed")\n'
+    )
+
+    # Blocked by default
+    ok_def, msg_def = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="run_tool_check",
+        starlark_body=exec_offline,
+        target_file="checks/policy.star",
+    )
+    assert not ok_def and "allow-exec-rules" in msg_def
+
+    # Permitted when opt-in allow_exec_rules=True and offline
+    ok_opt, _ = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="run_tool_check",
+        starlark_body=exec_offline,
+        target_file="checks/policy.star",
+        allow_exec_rules=True,
+    )
+    assert ok_opt
+
+    ok_false, _ = validate_monotonic_authority(
+        repo_root=tmp_path,
+        rule_name="run_tool_false",
+        starlark_body=exec_explicit_false,
+        target_file="checks/policy.star",
+        allow_exec_rules=True,
+    )
+    assert ok_false
+
+    # Bypasses must all be rejected even with allow_exec_rules=True
+    bypass_cases = [
+        (
+            "exec_net_true",
+            "def exec_net_true(ctx):\n"
+            '    ctx.os.exec(["curl", "x"], allow_network = True)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "literally False",
+        ),
+        (
+            "exec_net_int",
+            "def exec_net_int(ctx):\n"
+            '    ctx.os.exec(["curl", "x"], allow_network = 1)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "literally False",
+        ),
+        (
+            "exec_net_var",
+            "def exec_net_var(ctx):\n"
+            "    flag = True\n"
+            '    ctx.os.exec(["curl", "x"], allow_network = flag)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "literally False",
+        ),
+        (
+            "exec_pos_five",
+            "def exec_pos_five(ctx):\n"
+            '    ctx.os.exec(["curl"], ".", {}, [0], True)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "positional argument index 4",
+        ),
+        (
+            "exec_starred",
+            "def exec_starred(ctx):\n"
+            '    a = [["curl"], ".", {}, [0], True]\n'
+            "    ctx.os.exec(*a)\n"
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "starred *args",
+        ),
+        (
+            "exec_kwargs",
+            "def exec_kwargs(ctx):\n"
+            '    kw = {"allow_network": True}\n'
+            '    ctx.os.exec(["curl"], **kw)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "**kwargs",
+        ),
+        (
+            "exec_getattr",
+            "def exec_getattr(ctx):\n"
+            '    fn = getattr(ctx, "os")\n'
+            '    ctx.emit.finding(level = "error", message = str(fn))\n',
+            "getattr",
+        ),
+        (
+            "exec_alias_os",
+            "def exec_alias_os(ctx):\n"
+            "    o = ctx.os\n"
+            '    o.exec(["curl"], allow_network = True)\n'
+            '    ctx.emit.finding(level = "error", message = "x")\n',
+            "direct ctx.os",
+        ),
+    ]
+    for rname, body, needle in bypass_cases:
+        ok_b, msg_b = validate_monotonic_authority(
+            repo_root=tmp_path,
+            rule_name=rname,
+            starlark_body=body,
+            target_file="checks/policy.star",
+            allow_exec_rules=True,
+        )
+        assert not ok_b and needle in msg_b, (rname, ok_b, msg_b)
+
+
+def test_author_surgical_rollback_targeted_fmt_and_dir_cleanup(tmp_path: Path) -> None:
+    from shac_mcp.author import _remove_empty_dirs
+
+    # Fresh repo with NO checks/ directory yet and an unrelated dirty file
+    (tmp_path / "shac.textproto").write_text('min_shac_version: "0.1.0"\nallow_network: false\n')
+    dirty = tmp_path / "unrelated.star"
+    dirty.write_bytes(b"x=1\r\n")
+
+    rule_body = (
+        "def no_foo_literal(ctx):\n"
+        "    for p in ctx.scm.affected_files():\n"
+        '        if "FOO" in str(ctx.io.read_file(p)):\n'
+        '            ctx.emit.finding(level = "error", filepath = p, message = "no FOO")\n'
+    )
+    recorded_cmds: list[list[str]] = []
+
+    def fail_fmt_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        recorded_cmds.append(cmd)
+        if cmd[1] == "fmt":
+            return CommandResult(1, "", "fmt failed")
+        return CommandResult(0, "", "")
+
+    res = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_foo_literal",
+        docstring="Forbid FOO literal.",
+        starlark_body=rule_body,
+        positive_fixtures={"a.txt": "FOO"},
+        negative_fixtures={"a.txt": "bar"},
+        runner=fail_fmt_runner,
+        target_file="checks/new_policy.star",
+        test_file="checks/new_policy_test.star",
+        shac_bin="shac",
+    )
+    assert res["ok"] is False and res["stage"] == "live_repo_gate"
+    assert "targeted `shac fmt`" in res["error"]
+    assert ["shac", "fmt", "checks/new_policy.star", "checks/new_policy_test.star"] in recorded_cmds
+    # Newly created files and empty checks/ dir were cleanly removed; unrelated file untouched
+    assert not (tmp_path / "checks").exists()
+    assert dirty.read_bytes() == b"x=1\r\n"
+
+    # Existing CRLF files are restored byte-for-byte on live repo check failure
+    checks_dir = tmp_path / "checks"
+    checks_dir.mkdir()
+    orig_pol = b'def existing_ok(ctx):\r\n    ctx.emit.finding(level = "error", message = "ok")\r\n'
+    orig_tst = b'load("//checks/policy.star", "existing_ok")\r\n'
+    (checks_dir / "policy.star").write_bytes(orig_pol)
+    (checks_dir / "policy_test.star").write_bytes(orig_tst)
+
+    def fail_check_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[1] == "fmt":
+            return CommandResult(1, "", "shac: no checks to run\n")
+        if cmd[1] == "check":
+            return CommandResult(1, "", "check failed")
+        return CommandResult(0, "", "")
+
+    res2 = author_shac_rule(
+        repo_root=tmp_path,
+        rule_name="no_foo_literal",
+        docstring="Forbid FOO literal.",
+        starlark_body=rule_body,
+        positive_fixtures={"a.txt": "FOO"},
+        negative_fixtures={"a.txt": "bar"},
+        runner=fail_check_runner,
+        shac_bin="shac",
+    )
+    assert res2["ok"] is False
+    assert (checks_dir / "policy.star").read_bytes() == orig_pol
+    assert (checks_dir / "policy_test.star").read_bytes() == orig_tst
+
+    # _remove_empty_dirs ignores duplicates, non-existent dirs, and non-empty dirs
+    nonempty = tmp_path / "keep_me"
+    nonempty.mkdir()
+    (nonempty / "file.txt").write_text("hi", encoding="utf-8")
+    _remove_empty_dirs([nonempty, nonempty, tmp_path / "does_not_exist"])
+    assert nonempty.is_dir()
+
+
+def test_root_confinement_and_cli_security_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shac_mcp.server import _resolve_command_timeout
+    from shac_mcp.server import main as server_main
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _seed_sample_repo(workspace)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _seed_sample_repo(outside)
+    symlink_escape = workspace / "link_out"
+    symlink_escape.symlink_to(outside)
+
+    # repo_dir escaping allowed_root (direct or symlink) is rejected across tools
+    for bad_dir in (str(outside), "../outside", str(symlink_escape), "bad\x00path"):
+        is_err, data = dispatch_tool_call(
+            "shac_list_rules",
+            {"repo_dir": bad_dir},
+            lambda cmd, cwd: CommandResult(0, "", ""),
+            allowed_root=workspace,
+        )
+        assert is_err and data["ok"] is False and "error" in data
+
+    # receipt_out escaping allowed_root is rejected on shac_binary_cutover
+    is_err_r, data_r = dispatch_tool_call(
+        "shac_binary_cutover",
+        {
+            "repo_dir": str(workspace),
+            "flake_ref": ".#pkg",
+            "binary_name": "shac-mcp",
+            "receipt_out": str(outside / "escape.json"),
+        },
+        lambda cmd, cwd: CommandResult(0, "", ""),
+        enable_cutover=True,
+        allowed_root=workspace,
+    )
+    assert is_err_r and "receipt_out" in data_r["error"]
+
+    # Relative receipt_out inside allowed_root resolves cleanly; omitted receipt_out also works
+    is_err_in, _ = dispatch_tool_call(
+        "shac_binary_cutover",
+        {
+            "repo_dir": ".",
+            "flake_ref": ".#pkg",
+            "binary_name": "shac-mcp",
+            "receipt_out": "receipt.json",
+        },
+        lambda cmd, cwd: CommandResult(1, "", "stop at stage1"),
+        enable_cutover=True,
+        allowed_root=workspace,
+    )
+    assert is_err_in and (workspace / "receipt.json").is_file()
+
+    is_err_no_rcpt, _ = dispatch_tool_call(
+        "shac_binary_cutover",
+        {
+            "repo_dir": ".",
+            "flake_ref": ".#pkg",
+            "binary_name": "shac-mcp",
+        },
+        lambda cmd, cwd: CommandResult(1, "", "stop at stage1"),
+        enable_cutover=True,
+        allowed_root=workspace,
+    )
+    assert is_err_no_rcpt
+
+    # CLI flags: --root, --allow-any-repo-dir, --allow-exec-rules, --command-timeout
+    out = io.StringIO()
+    req = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "shac_list_rules", "arguments": {"repo_dir": str(outside)}},
+        }
+    )
+    rc = server_main(
+        ["--root", str(workspace), "--command-timeout", "30"],
+        stdin=io.StringIO(req + "\n"),
+        stdout=out,
+        runner=lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+    assert rc == 0
+    resp = json.loads(out.getvalue().strip())
+    assert resp["result"]["isError"] is True
+
+    out2 = io.StringIO()
+    rc2 = server_main(
+        ["--allow-any-repo-dir", "--allow-exec-rules"],
+        stdin=io.StringIO(req + "\n"),
+        stdout=out2,
+        runner=lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+    assert rc2 == 0
+    resp2 = json.loads(out2.getvalue().strip())
+    assert resp2["result"]["isError"] is False
+
+    # _resolve_command_timeout validation
+    assert _resolve_command_timeout(15.0) == 15.0
+    with pytest.raises(ValueError, match="--command-timeout"):
+        _resolve_command_timeout(0.0)
+    monkeypatch.setenv("SHAC_MCP_COMMAND_TIMEOUT", "45")
+    assert _resolve_command_timeout(None) == 45.0
+    monkeypatch.setenv("SHAC_MCP_COMMAND_TIMEOUT", "-5")
+    with pytest.raises(ValueError, match="SHAC_MCP_COMMAND_TIMEOUT"):
+        _resolve_command_timeout(None)
+
+
+def test_subprocess_runner_devnull_timeout_and_errors(tmp_path: Path) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    from shac_mcp.cutover import _run_subprocess, make_command_runner
+
+    captured_kwargs: dict[str, object] = {}
+
+    def ok_run(cmd: list[str], **kwargs: object) -> object:
+        captured_kwargs.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    res = _run_subprocess(["echo", "hi"], tmp_path, timeout=42.0, run_fn=ok_run)
+    assert res == CommandResult(0, "ok", "")
+    assert captured_kwargs["stdin"] is subprocess.DEVNULL
+    assert captured_kwargs["timeout"] == 42.0
+
+    def timeout_bytes(cmd: list[str], **kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0, output=b"partial", stderr=b"err")
+
+    t1 = _run_subprocess(["sleep", "9"], tmp_path, timeout=5.0, run_fn=timeout_bytes)
+    assert t1.returncode == 124 and t1.stdout == "partial" and "timed out after 5s" in t1.stderr
+
+    def timeout_str(cmd: list[str], **kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0, output="out", stderr=None)
+
+    t2 = _run_subprocess(["sleep", "9"], tmp_path, timeout=5.0, run_fn=timeout_str)
+    assert t2.returncode == 124 and t2.stdout == "out" and "timed out after 5s" in t2.stderr
+
+    def missing_bin(cmd: list[str], **kwargs: object) -> object:
+        raise FileNotFoundError("nope")
+
+    m_res = _run_subprocess(["missing-tool"], tmp_path, run_fn=missing_bin)
+    assert m_res.returncode == 127 and "Executable not found" in m_res.stderr
+
+    def os_err(cmd: list[str], **kwargs: object) -> object:
+        raise PermissionError("denied")
+
+    o_res = _run_subprocess(["bad-tool"], tmp_path, run_fn=os_err)
+    assert o_res.returncode == 126 and "denied" in o_res.stderr
+
+    assert callable(make_command_runner(timeout=10.0))
+    with pytest.raises(ValueError, match="command_timeout"):
+        make_command_runner(timeout=0)
+
+
+def test_shac_0_1_67_sarif_test_json_diff_base_and_fix_statuses(tmp_path: Path) -> None:
+    from shac_mcp.server import parse_sarif_findings, parse_test_json
+
+    _seed_sample_repo(tmp_path)
+
+    # 1. CL 1926513 shac fix completion lines in parse_shac_output
+    fix_checks, _ = parse_shac_output(
+        "- ruff_fmt (all good in 12ms)\n"
+        "- import_sort (1 finding to fix in 45ms)\n"
+        "- trailing_ws (2 findings to fix in 120ms)\n"
+    )
+    assert fix_checks == [
+        {"name": "ruff_fmt", "status": "success", "duration": "12ms"},
+        {"name": "import_sort", "status": "fixed", "duration": "45ms"},
+        {"name": "trailing_ws", "status": "fixed", "duration": "120ms"},
+    ]
+
+    # 2. Direct unit tests for parse_sarif_findings (multi-line, spans, fixes, edge cases)
+    assert parse_sarif_findings("{not-valid-json") == []
+    assert parse_sarif_findings("[]") == []
+    assert parse_sarif_findings('{"version": "2.1.0"}') == []
+
+    sarif_doc = json.dumps(
+        {
+            "version": "2.1.0",
+            "runs": [
+                "not-a-dict",
+                {
+                    "tool": {"driver": {"name": "policy_rule"}},
+                    "results": [
+                        {},
+                        {
+                            "level": "note",
+                            "message": {"text": "Line 1\nLine 2 detail"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": "src/app.py"},
+                                        "region": {
+                                            "startLine": 10,
+                                            "startColumn": 2,
+                                            "endLine": 12,
+                                            "endColumn": 8,
+                                        },
+                                    }
+                                }
+                            ],
+                            "fixes": [
+                                {
+                                    "artifactChanges": [
+                                        {
+                                            "replacements": [
+                                                {"insertedContent": {"text": "fixed_call()\n"}},
+                                                {"insertedContent": {"text": 123}},
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ],
+                        },
+                        {
+                            "level": "unknown_lvl",
+                            "message": {"text": "Check crashed\n\nTraceback..."},
+                            "locations": [],
+                        },
+                    ],
+                },
+            ],
+        }
+    )
+    parsed_sarif = parse_sarif_findings(sarif_doc)
+    assert parsed_sarif == [
+        {
+            "check": "policy_rule",
+            "level": "notice",
+            "filepath": "src/app.py",
+            "line": 10,
+            "col": 2,
+            "end_line": 12,
+            "end_col": 8,
+            "message": "Line 1\nLine 2 detail",
+            "replacements": ["fixed_call()\n"],
+        },
+        {
+            "check": "policy_rule",
+            "level": "error",
+            "filepath": "",
+            "line": 0,
+            "col": 0,
+            "message": "Check crashed\n\nTraceback...",
+        },
+    ]
+
+    # 3. Direct unit tests for parse_test_json (PASS/FAIL, durations, prints, edge cases)
+    assert parse_test_json("{bad-json") == []
+    assert parse_test_json('{"not": "a-list"}') == []
+
+    test_json_doc = json.dumps(
+        [
+            "skip-non-dict",
+            {
+                "name": "test_fast",
+                "file": "checks/policy_test.star",
+                "duration_nanos": 0,
+                "status": "PASS",
+            },
+            {
+                "name": "checks/policy_test.star:test_micro",
+                "file": "checks/policy_test.star",
+                "duration_nanos": 42_000,
+                "status": "PASS",
+                "prints": ["debug trace", 99],
+            },
+            {
+                "name": "",
+                "file": "checks/other_test.star",
+                "duration_nanos": 3_400_000,
+                "status": "FAIL",
+                "error": "expectation mismatch",
+                "backtrace": "checks/other_test.star:14: in test_fail",
+            },
+        ]
+    )
+    assert parse_test_json(test_json_doc) == [
+        {
+            "name": "checks/policy_test.star:test_fast",
+            "file": "checks/policy_test.star",
+            "status": "passed",
+            "duration": "0s",
+            "duration_nanos": 0,
+        },
+        {
+            "name": "checks/policy_test.star:test_micro",
+            "file": "checks/policy_test.star",
+            "status": "passed",
+            "duration": "42µs",
+            "duration_nanos": 42_000,
+            "prints": ["debug trace"],
+        },
+        {
+            "name": "checks/other_test.star",
+            "file": "checks/other_test.star",
+            "status": "failed",
+            "duration": "3ms",
+            "duration_nanos": 3_400_000,
+            "error": "expectation mismatch",
+            "backtrace": "checks/other_test.star:14: in test_fail",
+        },
+    ]
+
+    # 4. End-to-end dispatch_tool_call with --diff-base and real --json-output files
+    recorded_cmds: list[list[str]] = []
+
+    def json_writing_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        recorded_cmds.append(cmd)
+        json_flags = [arg for arg in cmd if arg.startswith("--json-output=")]
+        if cmd[1] == "check":
+            out_path = Path(json_flags[0].split("=", 1)[1])
+            out_path.write_text(sarif_doc, encoding="utf-8")
+            return CommandResult(1, "- policy_rule (failed in 4ms)\n", "")
+        if cmd[1] == "test":
+            out_path = Path(json_flags[0].split("=", 1)[1])
+            out_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "test_ok",
+                            "file": "checks/policy_test.star",
+                            "duration_nanos": 1_200_000,
+                            "status": "PASS",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            return CommandResult(0, "- checks/policy_test.star:test_ok (passed in 1ms)\n", "")
+        if cmd[1] == "fix":
+            out_path = Path(json_flags[0].split("=", 1)[1])
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "version": "2.1.0",
+                        "runs": [
+                            {
+                                "tool": {"driver": {"name": "unfixable"}},
+                                "results": [
+                                    {
+                                        "level": "warning",
+                                        "message": {"text": "Still needs manual edit"},
+                                        "locations": [
+                                            {
+                                                "physicalLocation": {
+                                                    "artifactLocation": {"uri": "shac.star"},
+                                                    "region": {"startLine": 3},
+                                                }
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return CommandResult(0, "- fmt_star (1 finding to fix in 2ms)\n", "")
+        return CommandResult(0, " shac.star | 2 +-\n", "")
+
+    err_chk, chk_data = dispatch_tool_call(
+        "shac_check",
+        {"repo_dir": str(tmp_path), "diff_base": "origin/main", "run_tests": True},
+        json_writing_runner,
+        shac_bin="shac",
+    )
+    assert err_chk is True
+    assert "--diff-base=origin/main" in recorded_cmds[0]
+    assert chk_data["findings"][0]["message"] == "Line 1\nLine 2 detail"
+    assert chk_data["tests"][0]["duration"] == "1ms"
+
+    recorded_cmds.clear()
+    err_fx, fx_data = dispatch_tool_call(
+        "shac_fix",
+        {"repo_dir": str(tmp_path), "diff_base": "HEAD~1"},
+        json_writing_runner,
+        shac_bin="shac",
+    )
+    assert err_fx is False
+    assert "--diff-base=HEAD~1" in recorded_cmds[0]
+    assert fx_data["checks"] == [{"name": "fmt_star", "status": "fixed", "duration": "2ms"}]
+    assert fx_data["findings"][0]["message"] == "Still needs manual edit"
+
+    # 5. Reject invalid diff_base values without invoking subprocesses
+    def fail_if_called(cmd: list[str], cwd: Path) -> CommandResult:
+        raise AssertionError(f"Unexpected subprocess call: {cmd}")
+
+    for bad_diff_base in (123, "--all", "-C", "HEAD main", "HEAD\nmain", "HEAD\x00", "HEAD\x7f"):
+        is_err, err_payload = dispatch_tool_call(
+            "shac_check",
+            {"repo_dir": str(tmp_path), "diff_base": bad_diff_base},
+            fail_if_called,
+            shac_bin="shac",
+        )
+        assert is_err and err_payload["ok"] is False and "diff_base" in err_payload["error"]
