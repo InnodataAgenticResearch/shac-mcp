@@ -76,21 +76,27 @@ Install shac and shac-mcp from https://github.com/InnodataAgenticResearch/shac-m
 ```
 
 ### Option A — Nix (includes Ubuntu 24.04 AppArmor-patched `shac`)
+
 ```bash
 nix run github:InnodataAgenticResearch/shac-mcp
 ```
 
 ### Option B — Python (`uvx`) + `shac`
+
 Install [`shac`](https://github.com/shac-project/shac):
+
 ```bash
 go install go.fuchsia.dev/shac-project/shac@latest
 ```
+
 Then run `shac-mcp` (pure Python 3.12+ stdlib, zero runtime dependencies):
+
 ```bash
 uvx --from git+https://github.com/InnodataAgenticResearch/shac-mcp shac-mcp
 ```
 
 ### Try the 60-Second Starter Repo
+
 ```bash
 cd examples/starter
 shac test
@@ -101,6 +107,7 @@ shac test
 ## MCP Client Configuration
 
 ### Claude Code (`.mcp.json`)
+
 ```json
 {
   "mcpServers": {
@@ -113,6 +120,7 @@ shac test
 ```
 
 ### Cursor / Windsurf
+
 ```json
 {
   "mcpServers": {
@@ -125,6 +133,7 @@ shac test
 ```
 
 ### OpenCode (`opencode.json`)
+
 ```json
 {
   "mcp": {
@@ -137,6 +146,7 @@ shac test
 ```
 
 ### Codex (`~/.codex/config.toml`)
+
 ```toml
 [mcp_servers.shac]
 command = "shac-mcp"
@@ -144,6 +154,7 @@ args = []
 ```
 
 ### Hermes Agent (`~/.hermes/config.yaml`)
+
 ```yaml
 mcp_servers:
   shac:
@@ -176,19 +187,23 @@ Every `vX.Y.Z` tag builds a reproducible Python wheel via Nix and publishes a Gi
 
 ```bash
 cosign verify-blob \
-  --bundle shac_mcp-0.2.2-py3-none-any.whl.sigstore.json \
+  --bundle shac_mcp-0.3.0-py3-none-any.whl.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/InnodataAgenticResearch/shac-mcp/\.github/workflows/release\.yml@refs/tags/v' \
-  shac_mcp-0.2.2-py3-none-any.whl
+  shac_mcp-0.3.0-py3-none-any.whl
 ```
 
 ---
 
 ## Documentation
 
+Full documentation lives in the strict Docusaurus 3 site under [`docs/`](docs/content/intro.md) (`just docs-serve` / `just docs-dev` on `127.0.0.1:3000` — see [`docs/content/docs-server.md`](docs/content/docs-server.md)):
+
 - [`AGENTS.md`](AGENTS.md) — Agent engineering contract, invariants, and SemVer release runbook.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — MCP JSON-RPC 2.0 protocol, add-only rule lock, and optional Nix cutover harness.
-- [`docs/INCIDENT_TO_POLICY_RATCHET.md`](docs/INCIDENT_TO_POLICY_RATCHET.md) — Turning recurring bugs into permanent Starlark checks.
+- [`STANDARDS.md`](STANDARDS.md) — Deterministic 100% coverage, linters, Trivy, and Docusaurus gates.
+- [`docs/content/architecture.md`](docs/content/architecture.md) — MCP JSON-RPC 2.0 protocol, add-only rule lock, and optional Nix cutover harness.
+- [`docs/content/incident-to-policy-ratchet.md`](docs/content/incident-to-policy-ratchet.md) — Turning recurring bugs into permanent Starlark checks.
+- [`docs/content/docs-server.md`](docs/content/docs-server.md) — Running the local `127.0.0.1:3000` documentation server and SSH port-forwarding.
 - [`SECURITY.md`](SECURITY.md) — Threat model, opt-in boundaries, and vulnerability reporting.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 100% deterministic coverage standards and local dev workflow.
 

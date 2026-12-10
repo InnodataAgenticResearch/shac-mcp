@@ -1,0 +1,20 @@
+extends: default
+ignore: |
+  flake.lock
+  node_modules/
+yaml-files:
+  - "*.yaml"
+  - "*.yml"
+  - .yamllint.yaml
+rules:
+  comments:
+    min-spaces-from-content: 1  # GitHub Actions SHA-pin comments (# v7.0.1) use 1 space
+  line-length:
+    max: 140
+    ignore: |
+      .github/workflows/
+  indentation:
+    indent-sequences: whatever
+  document-start: disable
+  truthy:
+    check-keys: false

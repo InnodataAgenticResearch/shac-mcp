@@ -16,11 +16,13 @@ Every pull request must pass:
 ## Running Locally
 
 With Nix:
+
 ```bash
 nix flake check -L
 ```
 
 Or inside `nix develop` (or a Python 3.12+ venv with `ruff`, `mypy`, `pytest`, `pytest-cov`, `pytest-randomly`):
+
 ```bash
 just check
 ```

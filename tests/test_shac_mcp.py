@@ -1322,9 +1322,9 @@ def test_author_rejects_removed_new_lines_api_and_version_sync(tmp_path: Path) -
     assert not ok and "affected_lines" in msg
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert __version__ == "0.2.2"
-    assert 'version = "0.2.2"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.2";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
+    assert __version__ == "0.3.0"
+    assert 'version = "0.3.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.3.0";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
 
 
 def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None:
