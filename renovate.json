@@ -7,7 +7,7 @@
   "branchPrefix": "renovate/",
   "timezone": "UTC",
   "schedule": [
-    "before 4am on every day"
+    "before 4am"
   ],
   "nix": {
     "enabled": true
