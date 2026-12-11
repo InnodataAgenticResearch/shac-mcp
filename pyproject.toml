@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shac-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "Self-authoring Shac Incident-to-Policy Ratchet MCP server (shac-mcp) and optional 5-stage transactional Nix binary cutover harness (shac-cutover-harness)."
 readme = "README.md"
 license = "Apache-2.0"

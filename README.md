@@ -49,6 +49,7 @@ def no_debug_breakpoints(ctx):
 | `shac_check` | Runs `shac check` (supports `all_files`, `no_untracked`, `diff_base`, `fail_level`, `only`/`skip` `*` globs, `vars`, and file/directory `paths`) and optionally `shac test` via `--json-output`, returning structured SARIF/JSON findings and test diagnostics. |
 | `shac_test` | Runs `shac test` directly via `--json-output` (supports `only`/`skip` `*` globs, `vars`, `quiet`, and scoped `checks/*_test.star` `paths`) for fast Starlark check-authoring TDD loops. |
 | `shac_fix` | Runs converged `shac fix` (formatters first, then auto-fixes; supports `all_files`, `no_untracked`, `diff_base`, `fail_level`, `fix_level`, `exit_zero`, `only`/`skip`, `vars`, and `paths`), returning structured SARIF remaining findings and `git diff --stat`. |
+| `shac_converge` | Stages agent-proposed file edits and/or 1-indexed span `replacements` in an isolated workspace copy, runs a bounded multi-pass `shac fix` + `shac fmt` + diff-scoped `shac check` convergence loop with `ctx.scm.affected_lines()` diff mapping, and promotes converged files into the working tree only when clean. |
 | `shac_author_rule` | Adds a new Starlark check + unit test behind the add-only rule lock, dry-run proof, and auto-undo repo gate. |
 | `shac_sync_docs` | Synchronizes (or drift-checks via `check_only: true`) marker-delimited runtime capability maps in `AGENTS.md` and architecture/design docs against live `shac.textproto` and `checks/*.star`. |
 

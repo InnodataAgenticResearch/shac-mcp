@@ -660,12 +660,12 @@ def test_mcp_server_dispatch_and_stdio_protocol(tmp_path: Path) -> None:
     assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
     list_resp = handle_mcp_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, fake_runner)
-    assert list_resp is not None and len(list_resp["result"]["tools"]) == 6
+    assert list_resp is not None and len(list_resp["result"]["tools"]) == 7
 
     list_resp_cutover = handle_mcp_message(
         {"jsonrpc": "2.0", "id": 31, "method": "tools/list"}, fake_runner, enable_cutover=True
     )
-    assert list_resp_cutover is not None and len(list_resp_cutover["result"]["tools"]) == 7
+    assert list_resp_cutover is not None and len(list_resp_cutover["result"]["tools"]) == 8
 
     unknown_method = handle_mcp_message({"jsonrpc": "2.0", "id": 4, "method": "nope"}, fake_runner)
     assert unknown_method is not None and unknown_method["error"]["code"] == -32601
@@ -1322,9 +1322,9 @@ def test_author_rejects_removed_new_lines_api_and_version_sync(tmp_path: Path) -
     assert not ok and "affected_lines" in msg
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert __version__ == "0.4.0"
-    assert 'version = "0.4.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.4.0";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
+    assert __version__ == "0.5.0"
+    assert 'version = "0.5.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.5.0";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
 
 
 def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None:
@@ -2262,3 +2262,395 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
 
     dependabot_yml = (live_root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     assert dependabot_yml.count("open-pull-requests-limit: 0") >= 2
+
+
+def test_apply_span_replacements_and_affected_lines_diff_parsing() -> None:
+    from shac_mcp.server import apply_span_replacements, parse_affected_lines_diff
+
+    # 1. Empty edit list is a no-op
+    ok0, out0, err0 = apply_span_replacements("alpha\nbeta\n", [])
+    assert ok0 and out0 == "alpha\nbeta\n" and err0 == "ok"
+
+    # 2. Whole-file replacement (start_line == 0) + exact duplicate deduplication
+    ok_w, out_w, _ = apply_span_replacements(
+        "old\n",
+        [
+            {"start_line": 0, "replacement": "whole_new\n", "check": "b"},
+            {"start_line": 0, "replacement": "whole_new\n", "check": "a"},
+        ],
+    )
+    assert ok_w and out_w == "whole_new\n"
+
+    # Conflicting whole-file + spanned replacement rejected
+    ok_wc, _, err_wc = apply_span_replacements(
+        "line1\nline2\n",
+        [
+            {"start_line": 0, "replacement": "all\n"},
+            {"start_line": 1, "start_col": 1, "end_line": 1, "end_col": 6, "replacement": "x"},
+        ],
+    )
+    assert not ok_wc and "overlap" in err_wc.lower()
+
+    # 3. Non-overlapping unsorted multi-span edits + end_col==0 (end-of-line) + EOF without newline
+    src = "first = 1\nsecond = 2\nthird = 3"
+    ok_m, out_m, _ = apply_span_replacements(
+        src,
+        [
+            {"start_line": 3, "start_col": 1, "end_line": 3, "end_col": 0, "replacement": "z = 30"},
+            {
+                "start_line": 1,
+                "start_col": 9,
+                "end_line": 1,
+                "end_col": 10,
+                "replacement": "10",
+                "check": "rule2",
+            },
+            # Byte-identical duplicate on line 1 is deduplicated cleanly
+            {
+                "start_line": 1,
+                "start_col": 9,
+                "end_line": 1,
+                "end_col": 10,
+                "replacement": "10",
+                "check": "rule1",
+            },
+            {"start_line": 2, "end_col": 0, "replacement": "second = 20\n"},
+        ],
+    )
+    assert ok_m and out_m == "first = 10\nsecond = 20\nz = 30"
+
+    # 4. Overlapping edits, out-of-bounds lines/cols, reversed spans, and invalid types rejected
+    for bad_content, bad_edits, expected_substr in (
+        (
+            "abcdef\n",
+            [
+                {"start_line": 1, "start_col": 2, "end_line": 1, "end_col": 5, "replacement": "X"},
+                {"start_line": 1, "start_col": 4, "end_line": 1, "end_col": 6, "replacement": "Y"},
+            ],
+            "overlap",
+        ),
+        ("", [{"start_line": 1, "start_col": 1, "replacement": "x"}], "out of range"),
+        ("abc\n", [{"start_line": 5, "start_col": 1, "replacement": "x"}], "out of range"),
+        ("abc\n", [{"start_line": 1, "end_line": 5, "replacement": "x"}], "out of range"),
+        ("abc\n", [{"start_line": 1, "start_col": 99, "replacement": "x"}], "out of range"),
+        (
+            "abc\n",
+            [{"start_line": 1, "start_col": 1, "end_line": 1, "end_col": 99, "replacement": "x"}],
+            "out of range",
+        ),
+        (
+            "abc\ndef\n",
+            [{"start_line": 2, "start_col": 2, "end_line": 1, "end_col": 2, "replacement": "x"}],
+            "end position precedes start",
+        ),
+        ("abc\n", [{"start_line": -1, "replacement": "x"}], "start_line"),
+        ("abc\n", [{"start_line": True, "replacement": "x"}], "start_line"),
+        ("abc\n", [{"start_line": 1, "start_col": 0, "replacement": "x"}], "start_col"),
+        ("abc\n", [{"start_line": 1, "end_line": 0, "replacement": "x"}], "end_line"),
+        ("abc\n", [{"start_line": 1, "end_col": -1, "replacement": "x"}], "end_col"),
+        ("abc\n", [{"start_line": 1, "replacement": 123}], "replacement"),
+        ("abc\n", [{"start_line": 1, "check": 99, "replacement": "x"}], "check"),
+    ):
+        ok_bad, _, err_bad = apply_span_replacements(bad_content, bad_edits)
+        assert not ok_bad and expected_substr in err_bad.lower(), (bad_edits, err_bad)
+
+    # 5. Unified git diff -U0 affected-lines parser
+    sample_diff = (
+        "diff --git a/src/a.py b/src/a.py\n"
+        "--- a/src/a.py\n"
+        "+++ b/src/a.py\n"
+        "@@ -1,0 +2,2 @@ def f():\n"
+        "+    x = 1\n"
+        "+    y = 2\n"
+        "@@ -8,2 +10,0 @@\n"
+        "-removed_a\n"
+        "-removed_b\n"
+        "@@ -12 +13 @@\n"
+        "-old\n"
+        "+new_single\n"
+        "\\ No newline at end of file\n"
+        "@@ malformed hunk @@\n"
+        "+ignored_without_valid_hunk\n"
+        "diff --git a/deleted.py b/deleted.py\n"
+        "--- a/deleted.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,1 +0,0 @@\n"
+        "-gone\n"
+        "+++ b/quoted_or_unprefixed.py\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+hello\n"
+        "+++ plain_rel.py\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+plain\n"
+    )
+    parsed_diff = parse_affected_lines_diff(sample_diff)
+    assert parsed_diff == {
+        "src/a.py": [
+            {"line": 2, "content": "    x = 1"},
+            {"line": 3, "content": "    y = 2"},
+            {"line": 13, "content": "new_single"},
+        ],
+        "quoted_or_unprefixed.py": [{"line": 1, "content": "hello"}],
+        "plain_rel.py": [{"line": 1, "content": "plain"}],
+    }
+    assert parse_affected_lines_diff("") == {}
+
+
+def test_shac_converge_multi_pass_loop_staging_and_confinement(tmp_path: Path) -> None:
+    _seed_sample_repo(tmp_path)
+    (tmp_path / "src").mkdir()
+    app_file = tmp_path / "src" / "app.py"
+    app_file.write_text("x=1\ny = 2\n", encoding="utf-8")
+    untouched_file = tmp_path / "src" / "keep.py"
+    untouched_file.write_text("KEEP = True\n", encoding="utf-8")
+
+    # Case 1: 2-pass convergence (agent proposes span replacement + new file; pass 1 fix + fmt
+    # leaves one 2nd-order finding; pass 2 fix + fmt converges to 0 findings and promotes to live)
+    pass_counter = {"fix": 0}
+
+    def two_pass_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        # Must NEVER execute inside live tmp_path during staging
+        assert cwd != tmp_path
+        if cmd[0] == "git":
+            return CommandResult(
+                0,
+                "--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1,2 @@\n+x = 10\n+y = 20\n"
+                "--- /dev/null\n+++ b/src/new_mod.py\n@@ -0,0 +1,1 @@\n+z = 30\n",
+                "",
+            )
+        sub = cmd[1]
+        sarif_arg = next((a.split("=", 1)[1] for a in cmd if a.startswith("--json-output=")), "")
+        staged_app = cwd / "src" / "app.py"
+        staged_new = cwd / "src" / "new_mod.py"
+        if sub == "fix":
+            pass_counter["fix"] += 1
+            if pass_counter["fix"] == 1:
+                # Agent replaced line 1 to 'x=10\n'; pass-1 fixer normalizes y -> 20
+                assert staged_app.read_text("utf-8") == "x=10\ny = 2\n"
+                assert staged_new.read_text("utf-8") == "z=30\n"
+                staged_app.write_text("x=10\ny = 20\n", encoding="utf-8")
+            else:
+                # Pass-2 fixer normalizes new_mod
+                staged_new.write_text("z = 30\n", encoding="utf-8")
+            Path(sarif_arg).write_text('{"runs":[{"results":[]}]}', encoding="utf-8")
+            return CommandResult(0, "- fixer (passed in 3ms)\n", "")
+        if sub == "fmt":
+            # Formatter spaces 'x=10' -> 'x = 10'
+            staged_app.write_text(
+                staged_app.read_text("utf-8").replace("x=10", "x = 10"),
+                encoding="utf-8",
+            )
+            return CommandResult(0, "", "")
+        assert sub == "check"
+        if pass_counter["fix"] == 1:
+            Path(sarif_arg).write_text(
+                json.dumps(
+                    {
+                        "runs": [
+                            {
+                                "results": [
+                                    {
+                                        "ruleId": "spacer",
+                                        "level": "error",
+                                        "message": {"text": "space needed in new_mod"},
+                                        "locations": [
+                                            {
+                                                "physicalLocation": {
+                                                    "artifactLocation": {"uri": "src/new_mod.py"},
+                                                    "region": {"startLine": 1, "startColumn": 1},
+                                                }
+                                            }
+                                        ],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return CommandResult(1, "", "")
+        Path(sarif_arg).write_text('{"runs":[{"results":[]}]}', encoding="utf-8")
+        return CommandResult(0, "- spacer (passed in 2ms)\n", "")
+
+    is_err, res = dispatch_tool_call(
+        "shac_converge",
+        {
+            "repo_dir": str(tmp_path),
+            "proposed_files": {"src/new_mod.py": "z=30\n"},
+            "replacements": [
+                {
+                    "file": "src/app.py",
+                    "start_line": 1,
+                    "start_col": 1,
+                    "end_line": 1,
+                    "end_col": 4,
+                    "replacement": "x=10",
+                }
+            ],
+            "max_passes": 4,
+            "fix_level": "notice",
+        },
+        two_pass_runner,
+        shac_bin="shac",
+    )
+    assert not is_err and res["ok"] is True
+    assert res["converged"] is True
+    assert res["applied_to_working_tree"] is True
+    assert res["passes_run"] == 2
+    assert res["changed_files"] == ["src/app.py", "src/new_mod.py"]
+    assert app_file.read_text("utf-8") == "x = 10\ny = 20\n"
+    assert (tmp_path / "src" / "new_mod.py").read_text("utf-8") == "z = 30\n"
+    assert untouched_file.read_text("utf-8") == "KEEP = True\n"
+    assert res["affected_lines"]["src/app.py"][0] == {"line": 1, "content": "x = 10"}
+
+    # Case 2: Dry-run (apply_to_working_tree=False, all_files=True) converges without mutating tree
+    is_err_dry, res_dry = dispatch_tool_call(
+        "shac_converge",
+        {
+            "repo_dir": str(tmp_path),
+            "proposed_files": {"src/app.py": "x = 999\n"},
+            "apply_to_working_tree": False,
+            "all_files": True,
+        },
+        lambda cmd, cwd: CommandResult(0, "", ""),
+        shac_bin="shac",
+    )
+    assert not is_err_dry and res_dry["ok"] is True
+    assert res_dry["applied_to_working_tree"] is False
+    assert app_file.read_text("utf-8") == "x = 10\ny = 20\n"
+
+    # Case 3: Unfixable finding stops early at fixed point (0 byte changes in pass 1) and does NOT
+    # touch live working tree (commit_partial=False); annotates on_affected_line + handles
+    # unborn HEAD git diff fallback + no-SARIF text fallback + "no checks to run" fmt message
+    def unfixable_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[0] == "git":
+            if "HEAD" in cmd:
+                return CommandResult(128, "", "fatal: ambiguous argument 'HEAD'")
+            return CommandResult(
+                0,
+                "--- a/src/app.py\n+++ b/src/app.py\n@@ -1,1 +1,1 @@\n+bad = 1\n",
+                "",
+            )
+        if cmd[1] == "fmt":
+            return CommandResult(1, "", "shac: no checks to run\n")
+        if cmd[1] == "fix":
+            return CommandResult(1, "", "fix warning")
+        return CommandResult(
+            1,
+            "[policy_check/error] src/app.py:1:1: bad on affected line\n"
+            "[policy_check/error] src/app.py:2:1: bad on untouched line\n"
+            "[policy_check/error] repo-level finding\n",
+            "check stderr",
+        )
+
+    is_err_unf, res_unf = dispatch_tool_call(
+        "shac_converge",
+        {
+            "repo_dir": str(tmp_path),
+            "proposed_files": {"src/app.py": "bad = 1\ny = 20\n"},
+            "max_passes": 3,
+        },
+        unfixable_runner,
+        shac_bin="shac",
+    )
+    assert is_err_unf and res_unf["ok"] is False and res_unf["converged"] is False
+    assert res_unf["passes_run"] == 1
+    assert res_unf["applied_to_working_tree"] is False
+    assert app_file.read_text("utf-8") == "x = 10\ny = 20\n"
+    assert [f["on_affected_line"] for f in res_unf["findings"]] == [True, False, False]
+    assert "check stderr" in res_unf["stderr"]
+
+    # Case 4: Thrashing fixer that keeps mutating up to max_passes + commit_partial=True + real fmt
+    # failure + explicit diff_base + explicit paths + file deletion detection
+    thrash_step = {"n": 0}
+
+    def thrash_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        if cmd[0] == "git":
+            assert "origin/main" in cmd
+            return CommandResult(0, "", "")
+        if cmd[1] == "fix":
+            thrash_step["n"] += 1
+            (cwd / "src" / "app.py").write_text(f"step = {thrash_step['n']}\n", encoding="utf-8")
+            (cwd / "src" / "keep.py").unlink(missing_ok=True)
+            return CommandResult(1, "", "")
+        if cmd[1] == "fmt":
+            return CommandResult(1, "fmt failure detail", "")
+        return CommandResult(1, "[policy_check/error] src/app.py:1:1: still broken\n", "")
+
+    is_err_thr, res_thr = dispatch_tool_call(
+        "shac_converge",
+        {
+            "repo_dir": str(tmp_path),
+            "paths": ["src/app.py"],
+            "diff_base": "origin/main",
+            "max_passes": 2,
+            "commit_partial": True,
+        },
+        thrash_runner,
+        shac_bin="shac",
+    )
+    assert is_err_thr and res_thr["passes_run"] == 2
+    assert res_thr["applied_to_working_tree"] is True
+    assert app_file.read_text("utf-8") == "step = 2\n"
+    assert not untouched_file.exists()
+    assert "fmt failure detail" in res_thr["stderr"]
+
+    # Case 5: Authority confinement & input validation rejections
+    outside = tmp_path.parent / f"{tmp_path.name}_outside"
+    outside.mkdir(exist_ok=True)
+    (outside / "secret.py").write_text("SECRET = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "escape_sym.py").symlink_to(outside / "secret.py")
+    (tmp_path / "src" / "policy_sym.py").symlink_to(tmp_path / "checks" / "policy.star")
+    (tmp_path / "escape_dir").symlink_to(outside)
+    (tmp_path / ".github").mkdir(exist_ok=True)
+    (tmp_path / ".github" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (tmp_path / "src" / "gh_sym.yml").symlink_to(tmp_path / ".github" / "ci.yml")
+    (tmp_path / "src" / "sub_dir").mkdir(exist_ok=True)
+
+    for bad_args in (
+        {"max_passes": 0},
+        {"max_passes": 11},
+        {"max_passes": True},
+        {"max_passes": "two"},
+        {"proposed_files": ["not-a-dict"]},
+        {"proposed_files": {"src/app.py": 123}},
+        {"replacements": "not-a-list"},
+        {"replacements": ["not-a-dict"]},
+        {"replacements": [{"replacement": "x"}]},
+        {"replacements": [{"file": 123, "replacement": "x"}]},
+        {"replacements": [{"file": "src/does_not_exist.py", "replacement": "x"}]},
+        {"replacements": [{"file": "src/sub_dir", "replacement": "x"}]},
+        {
+            "replacements": [
+                {"file": "src/app.py", "start_line": 99, "start_col": 1, "replacement": "x"}
+            ]
+        },
+        {"proposed_files": {"": "x"}},
+        {"proposed_files": {"-flag.py": "x"}},
+        {"proposed_files": {"/etc/passwd": "x"}},
+        {"proposed_files": {"../outside.py": "x"}},
+        {"proposed_files": {"bad\x00.py": "x"}},
+        {"proposed_files": {"\U00018d1f.py": "x"}},
+        {"proposed_files": {"shac.star": "x"}},
+        {"proposed_files": {"shac.textproto": "x"}},
+        {"proposed_files": {"checks/policy.star": "x"}},
+        {"proposed_files": {".git/config": "x"}},
+        {"proposed_files": {".github/ci.yml": "x"}},
+        {"proposed_files": {"src/escape_sym.py": "x"}},
+        {"proposed_files": {"src/policy_sym.py": "x"}},
+        {"proposed_files": {"src/gh_sym.yml": "x"}},
+        {"proposed_files": {"escape_dir/new.py": "x"}},
+        {"proposed_files": {"src/sub_dir": "x"}},
+        {"fail_level": "bogus"},
+        {"fix_level": "bogus"},
+        {"only": 123},
+        {"fix_level": 123},
+    ):
+        err_b, res_b = dispatch_tool_call(
+            "shac_converge",
+            {"repo_dir": str(tmp_path), **bad_args},
+            lambda cmd, cwd: CommandResult(0, "", ""),
+            shac_bin="shac",
+        )
+        assert err_b and res_b["ok"] is False and "error" in res_b, (bad_args, res_b)

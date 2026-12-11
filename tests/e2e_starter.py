@@ -10,10 +10,11 @@ from pathlib import Path
 
 from shac_mcp.author import author_shac_rule
 from shac_mcp.cutover import default_command_runner
+from shac_mcp.server import run_shac_converge
 
 
 def run_e2e_starter(repo_root: Path | None = None) -> None:
-    """Copy `examples/starter` into a temp git repo and verify `shac_author_rule` end-to-end."""
+    """Copy `examples/starter` into a temp git repo and verify author + converge end-to-end."""
     base = repo_root if repo_root is not None else Path(__file__).resolve().parents[1]
     starter_src = base / "examples" / "starter"
     with tempfile.TemporaryDirectory() as tmp:
@@ -50,6 +51,23 @@ def run_e2e_starter(repo_root: Path | None = None) -> None:
         )
         if res.get("ok") is not True:
             raise RuntimeError(f"Starter author_shac_rule E2E failed: {res}")
+
+        # Verify shac_converge keeps live working tree untouched when violation remains
+        bad_conv = run_shac_converge(
+            repo,
+            default_command_runner,
+            proposed_files={"app.py": "import pdb; pdb.set_trace()\n"},
+        )
+        if bad_conv.get("ok") is not False or (repo / "app.py").exists():
+            raise RuntimeError(f"Expected unconverged proposal not to mutate tree: {bad_conv}")
+
+        good_conv = run_shac_converge(
+            repo,
+            default_command_runner,
+            proposed_files={"app.py": 'print("clean")\n'},
+        )
+        if good_conv.get("ok") is not True or not (repo / "app.py").is_file():
+            raise RuntimeError(f"Starter run_shac_converge E2E failed: {good_conv}")
 
 
 if __name__ == "__main__":

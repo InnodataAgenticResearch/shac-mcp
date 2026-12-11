@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import io
+import tempfile
 from pathlib import Path
 
 from hypothesis import given, seed, settings
@@ -186,3 +187,17 @@ def test_fuzz_shac_test_and_sync_docs_never_escape_or_inject(
     )
     assert isinstance(err_d, bool)
     assert isinstance(res_d, dict)
+
+    with tempfile.TemporaryDirectory() as fuzz_repo:
+        err_c, res_c = dispatch_tool_call(
+            "shac_converge",
+            {
+                "repo_dir": fuzz_repo,
+                "proposed_files": {doc_path: "x\n"},
+                "apply_to_working_tree": False,
+            },
+            capture,
+            shac_bin="shac",
+        )
+        assert isinstance(err_c, bool)
+        assert isinstance(res_c, dict)
