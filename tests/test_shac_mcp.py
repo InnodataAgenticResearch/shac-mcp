@@ -2263,6 +2263,15 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     dependabot_yml = (live_root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     assert dependabot_yml.count("open-pull-requests-limit: 0") >= 2
 
+    automerge_wf = (live_root / ".github" / "workflows" / "automerge-review.yml").read_text(
+        encoding="utf-8",
+    )
+    assert "ACTIONS_TOK: ${{ secrets.GITHUB_TOKEN }}" in automerge_wf
+    assert (
+        'PR_AUTHOR == "app/github-actions"' in automerge_wf or "app/github-actions" in automerge_wf
+    )
+    assert "--squash --delete-branch" in automerge_wf
+
 
 def test_apply_span_replacements_and_affected_lines_diff_parsing() -> None:
     from shac_mcp.server import apply_span_replacements, parse_affected_lines_diff
