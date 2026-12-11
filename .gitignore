@@ -13,3 +13,7 @@ build/
 .venv/
 result
 result-*
+docs/node_modules/
+docs/.docusaurus/
+docs/build/
+uv.lock

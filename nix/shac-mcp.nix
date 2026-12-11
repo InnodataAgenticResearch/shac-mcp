@@ -7,7 +7,7 @@
 }:
 pkgs.python3Packages.buildPythonApplication {
   pname = "shac-mcp";
-  version = "0.2.2";
+  version = "0.3.0";
   pyproject = true;
   src = ./..;
 

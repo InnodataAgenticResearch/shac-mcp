@@ -1,0 +1,14 @@
+# Markdown lint for every .md in the repo. Disabled rules, and why:
+config:
+  MD013: false  # line length: prose and tables wrap naturally
+  MD033: false  # inline HTML: docs/README anchors and tables
+  MD041: false  # first line heading: Docusaurus frontmatter precedes headings
+  MD024:
+    siblings_only: true  # repeated headings are fine in different sections
+globs:
+  - "**/*.md"
+ignores:
+  - "node_modules/**"
+  - "docs/.docusaurus/**"
+  - "docs/build/**"
+  - "AGENTS.md"  # protected agent-instruction file (pre-existing formatting)

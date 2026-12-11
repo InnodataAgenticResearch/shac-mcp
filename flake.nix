@@ -51,11 +51,76 @@
             exec ${pythonFor pkgs}/bin/python3 -m mypy "$@"
           ''
         );
+      devTools =
+        pkgs: with pkgs; [
+          (pytestFor pkgs)
+          (mypyFor pkgs)
+          (shacFor pkgs)
+          (pythonFor pkgs)
+          ruff
+          nixfmt
+          statix
+          deadnix
+          shellcheck
+          shfmt
+          yamllint
+          markdownlint-cli2
+          nodejs_22
+          prettier
+          just
+          git
+        ];
       shacMcpFor =
         pkgs:
         pkgs.callPackage ./nix/shac-mcp.nix {
           shac = shacFor pkgs;
           toolPackages = [ pkgs.git ];
+        };
+      docsFor =
+        pkgs:
+        pkgs.stdenv.mkDerivation {
+          pname = "shac-mcp-docs";
+          version = "0.3.0";
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = ./docs;
+          };
+          npmRoot = "docs";
+          npmDeps = pkgs.fetchNpmDeps {
+            src = ./docs;
+            hash = "sha256-Y2YCnPCRnHK8l3iIH1s66ymY04jbbE8x2Qt7zY/L3Lk=";
+          };
+          nativeBuildInputs = [
+            pkgs.nodejs_22
+            pkgs.npmHooks.npmConfigHook
+          ];
+          buildPhase = ''
+            runHook preBuild
+            cd docs
+            npm run build
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            npm run lint
+            runHook postCheck
+          '';
+          installPhase = ''
+            cp -r build $out
+          '';
+        };
+      docsServeFor =
+        pkgs:
+        pkgs.writeShellApplication {
+          name = "shac-mcp-docs-serve";
+          runtimeInputs = [ pkgs.python3 ];
+          text = ''
+            port="''${PORT:-3000}"
+            echo "shac-mcp docs: http://127.0.0.1:$port   (Ctrl-C to stop)"
+            echo "from a laptop: gcloud compute ssh <vm> -- -L $port:localhost:$port"
+            exec python3 -m http.server --bind 127.0.0.1 "$port" --directory ${docsFor pkgs}
+          '';
         };
     in
     {
@@ -63,6 +128,7 @@
         default = shacMcpFor pkgs;
         shac-mcp = shacMcpFor pkgs;
         shac = shacFor pkgs;
+        docs = docsFor pkgs;
       });
 
       apps = forAllSystems (pkgs: {
@@ -71,22 +137,16 @@
           program = "${shacMcpFor pkgs}/bin/shac-mcp";
           meta.description = "Run the shac-mcp stdio MCP server";
         };
+        docs-serve = {
+          type = "app";
+          program = "${docsServeFor pkgs}/bin/shac-mcp-docs-serve";
+          meta.description = "Build and serve shac-mcp Docusaurus docs on 127.0.0.1:3000";
+        };
       });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [
-            (pytestFor pkgs)
-            (mypyFor pkgs)
-            (shacFor pkgs)
-            (pythonFor pkgs)
-            ruff
-            nixfmt
-            statix
-            deadnix
-            just
-            git
-          ];
+          packages = devTools pkgs;
         };
       });
 
@@ -94,20 +154,11 @@
 
       checks = forAllSystems (pkgs: {
         shac-mcp = shacMcpFor pkgs;
+        docs = docsFor pkgs;
         ci =
           pkgs.runCommand "shac-mcp-ci"
             {
-              nativeBuildInputs = with pkgs; [
-                (pytestFor pkgs)
-                (mypyFor pkgs)
-                (shacFor pkgs)
-                (pythonFor pkgs)
-                ruff
-                nixfmt
-                statix
-                deadnix
-                git
-              ];
+              nativeBuildInputs = devTools pkgs;
             }
             ''
               cp -r ${self} src
@@ -133,40 +184,7 @@
               git commit -q -m "ci"
               shac test
               shac check --all
-              PYTHONPATH=src python3 -c '
-              import shutil, tempfile
-              from pathlib import Path
-              from shac_mcp.author import author_shac_rule
-              from shac_mcp.cutover import default_command_runner
-              with tempfile.TemporaryDirectory() as d:
-                  repo = Path(d) / "starter"
-                  shutil.copytree("examples/starter", repo)
-                  default_command_runner(["git", "init", "-q"], repo)
-                  default_command_runner(["git", "config", "user.email", "ci@example.com"], repo)
-                  default_command_runner(["git", "config", "user.name", "CI"], repo)
-                  default_command_runner(["git", "commit", "--allow-empty", "-q", "-m", "root"], repo)
-                  default_command_runner(["git", "add", "-A"], repo)
-                  default_command_runner(["git", "commit", "-q", "-m", "init"], repo)
-                  t_res = default_command_runner(["shac", "test"], repo)
-                  assert t_res.returncode == 0, t_res
-                  res = author_shac_rule(
-                      repo_root=repo,
-                      rule_name="no_debug_pdb",
-                      docstring="Forbid breakpoint() or pdb.set_trace() in source files.",
-                      starlark_body=(
-                          "def no_debug_pdb(ctx):\n"
-                          "    for p in ctx.scm.affected_files():\n"
-                          "        if p.endswith(\"_test.star\") or p == \"checks/policy.star\":\n"
-                          "            continue\n"
-                          "        if \"pdb.set_trace()\" in str(ctx.io.read_file(p)):\n"
-                          "            ctx.emit.finding(level = \"error\", filepath = p, message = \"remove pdb\")\n"
-                      ),
-                      positive_fixtures={"app.py": "import pdb; pdb.set_trace()\n"},
-                      negative_fixtures={"app.py": "print(\"ok\")\n"},
-                      runner=default_command_runner,
-                  )
-                  assert res["ok"] is True, res
-              '
+              PYTHONPATH=src python3 tests/e2e_starter.py
               touch $out
             '';
       });

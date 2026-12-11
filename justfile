@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Run the full quality gate: root shac dogfooding, format check, lint, strict types, 2x randomized 100%-coverage tests, and starter shac tests.
+# Run the full quality gate: shac (format + lint + policy), types, 2x randomized 100%-coverage tests, starter E2E, and hermetic Docusaurus build.
 check:
     shac test
     shac check --all
@@ -9,12 +9,20 @@ check:
     python3 -m mypy --strict src tests
     python3 -m pytest
     python3 -m pytest
-    shac test checks/policy_test.star
+    PYTHONPATH=src python3 tests/e2e_starter.py
+    nix build .#docs --no-link
 
-# Auto-format Python and Nix files.
+# Docs: build the Docusaurus site hermetically with Nix and serve on 127.0.0.1:3000. Ctrl-C stops.
+docs-serve:
+    nix run .#docs-serve
+
+# Docs: live-reload Docusaurus server on 127.0.0.1:3000 while editing pages. Ctrl-C stops.
+docs-dev:
+    cd docs && npm ci --no-audit --no-fund && npx docusaurus start --host 127.0.0.1 --port 3000 --no-open
+
+# Auto-format all files via shac formatters.
 fmt:
-    ruff format src tests
-    nixfmt flake.nix nix/shac.nix nix/shac-mcp.nix
+    shac fmt
 
 # Run deterministic randomized unit + property-fuzz tests with 100% branch coverage.
 test:

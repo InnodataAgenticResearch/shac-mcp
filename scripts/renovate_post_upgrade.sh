@@ -14,15 +14,15 @@ set -euo pipefail
 nix flake update --commit-lock-file=false
 
 if ! nix build .#shac --no-link >/dev/null 2>build_shac.err; then
-  nix run github:Mic92/nix-update -- --flake shac --version=skip 2>/dev/null || true
-  if ! nix build .#shac --no-link >/dev/null 2>build_shac.err; then
-    GOT_HASH="$(sed -n 's/.*got:[[:space:]]*\(sha256-[A-Za-z0-9+/=]*\).*/\1/p' build_shac.err | tail -n 1)"
-    if [[ -z "${GOT_HASH}" ]]; then
-      cat build_shac.err >&2
-      rm -f build_shac.err
-      exit 1
-    fi
-    python3 - "${GOT_HASH}" <<'PY'
+	nix run github:Mic92/nix-update -- --flake shac --version=skip 2>/dev/null || true
+	if ! nix build .#shac --no-link >/dev/null 2>build_shac.err; then
+		GOT_HASH="$(sed -n 's/.*got:[[:space:]]*\(sha256-[A-Za-z0-9+/=]*\).*/\1/p' build_shac.err | tail -n 1)"
+		if [[ -z "${GOT_HASH}" ]]; then
+			cat build_shac.err >&2
+			rm -f build_shac.err
+			exit 1
+		fi
+		python3 - "${GOT_HASH}" <<'PY'
 import pathlib, re, sys
 new_hash = sys.argv[1]
 p = pathlib.Path("nix/shac.nix")
@@ -32,14 +32,14 @@ if count != 1:
     raise SystemExit("Failed to update vendorHash in nix/shac.nix")
 p.write_text(updated, encoding="utf-8")
 PY
-  fi
+	fi
 fi
 rm -f build_shac.err
 
 SHAC_OUT="$(nix build .#shac --no-link --print-out-paths)"
 SHAC_VER="$("${SHAC_OUT}/bin/shac" version | awk '{print $NF}' | sed 's/^v//')"
 if [[ "${SHAC_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  python3 - "${SHAC_VER}" <<'PY'
+	python3 - "${SHAC_VER}" <<'PY'
 import pathlib, re, sys
 ver = sys.argv[1]
 for rel in ("shac.textproto", "examples/starter/shac.textproto"):
