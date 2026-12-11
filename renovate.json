@@ -41,6 +41,7 @@
       "description": "Group lockstep Nix, upstream shac, Python, and GitHub Action updates into one atomic PR",
       "matchManagers": [
         "nix",
+        "npm",
         "pep621",
         "pip_requirements",
         "github-actions",
@@ -65,6 +66,8 @@
       "flake.nix",
       "flake.lock",
       "nix/shac.nix",
+      "docs/package.json",
+      "docs/package-lock.json",
       "shac.textproto",
       "examples/starter/shac.textproto",
       "pyproject.toml",

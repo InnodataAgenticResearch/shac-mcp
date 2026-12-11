@@ -81,4 +81,4 @@ jobs:
           startsWith(github.head_ref, 'renovate/') ||
           startsWith(github.head_ref, 'auto/') ||
           startsWith(github.head_ref, 'dependabot/')
-        run: nix develop -c shac check --var=automated_pr=true
+        run: nix develop -c shac check --diff-base=origin/main --var=automated_pr=true
