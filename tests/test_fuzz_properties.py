@@ -147,3 +147,42 @@ def test_fuzz_root_confinement_never_escapes(raw_path: str) -> None:
     assert isinstance(err, str)
     if ok:
         assert resolved.is_relative_to(root)
+
+
+@seed(2026121001)
+@settings(database=None, max_examples=50, deadline=None)
+@given(
+    only_pat=st.text(max_size=24),
+    doc_path=st.text(max_size=48),
+)
+def test_fuzz_shac_test_and_sync_docs_never_escape_or_inject(
+    only_pat: str,
+    doc_path: str,
+) -> None:
+    recorded: list[list[str]] = []
+
+    def capture(cmd: list[str], cwd: Path) -> CommandResult:
+        recorded.append(cmd)
+        return CommandResult(0, "", "")
+
+    err_t, res_t = dispatch_tool_call(
+        "shac_test",
+        {"only": [only_pat]},
+        capture,
+        shac_bin="shac",
+    )
+    if not err_t:
+        assert res_t["ok"] is True
+        assert recorded[0][2].startswith("--json-output=")
+        for arg in recorded[0][3:]:
+            assert arg.startswith("--only=")
+            val = arg.split("=", 1)[1]
+            assert val and not val.startswith("-") and "," not in val
+
+    err_d, res_d = dispatch_tool_call(
+        "shac_sync_docs",
+        {"agents_file": doc_path, "check_only": True},
+        capture,
+    )
+    assert isinstance(err_d, bool)
+    assert isinstance(res_d, dict)

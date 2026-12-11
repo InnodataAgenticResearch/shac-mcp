@@ -39,7 +39,8 @@ jobs:
           PYTHONPATH=src printf '%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-            | PYTHONPATH=src python -m shac_mcp.server | python -c 'import json,sys; msgs=[json.loads(l) for l in sys.stdin]; assert len(msgs)==2 and msgs[0]["result"]["serverInfo"]["name"]=="shac-mcp" and len(msgs[1]["result"]["tools"])==4'
+            | PYTHONPATH=src python -m shac_mcp.server | python -c 'import json,sys; msgs=[json.loads(l) for l in sys.stdin]; assert len(msgs)==2 and msgs[0]["result"]["serverInfo"]["name"]=="shac-mcp" and len(msgs[1]["result"]["tools"])==6'
+          PYTHONPATH=src python -c 'from pathlib import Path; from shac_mcp.server import sync_runtime_docs; r = sync_runtime_docs(Path("."), design_file="docs/ARCHITECTURE.md", check_only=True); assert r["ok"], r'
 
   trivy:
     runs-on: ubuntu-24.04

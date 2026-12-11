@@ -32,8 +32,10 @@ uvx --from git+https://github.com/InnodataAgenticResearch/shac-mcp shac-mcp
 | --- | --- | --- |
 | `shac_list_rules` | Enabled | Lists all checks in `shac.star` and `checks/*.star` with docstrings and unit-test coverage. |
 | `shac_check` | Enabled | Runs `shac check` and optional `shac test` (`--json-output`), returning structured SARIF/JSON findings. |
+| `shac_test` | Enabled | Runs `shac test` directly (`--json-output`) with `only`/`skip`/`vars` and scoped `*_test.star` paths for Starlark TDD. |
 | `shac_fix` | Enabled | Runs converged `shac fix`, returning remaining findings and `git diff --stat`. |
 | `shac_author_rule` | Enabled | Authors a new Starlark check + unit test behind the add-only AST lock, sandbox TDD, and surgical rollback gate. |
+| `shac_sync_docs` | Enabled | Syncs or drift-checks marker-delimited runtime capability maps in `AGENTS.md` and design/architecture docs. |
 | `shac_binary_cutover` | Opt-in (`--enable-cutover`) | 5-stage transactional Nix binary cutover with watchdog health verification and automatic `nix profile rollback`. |
 
 ## Next Pages

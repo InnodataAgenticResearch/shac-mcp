@@ -1,0 +1,29 @@
+name: Runtime Docs Sync Audit
+
+on:
+  schedule:
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  runtime-docs-drift:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify AGENTS.md and docs/ARCHITECTURE.md match live Starlark runtime capabilities
+        run: |
+          PYTHONPATH=src python -c '
+          from pathlib import Path
+          from shac_mcp.server import sync_runtime_docs
+          res = sync_runtime_docs(Path("."), design_file="docs/ARCHITECTURE.md", check_only=True)
+          assert res["ok"] is True, f"Runtime docs drifted from shac.textproto / checks/*.star: {res}"
+          '

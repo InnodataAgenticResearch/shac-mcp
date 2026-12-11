@@ -11,8 +11,10 @@ title: Architecture
   shac-mcp (src/shac_mcp/server.py)
    |-- shac_list_rules      -> lists checks in shac.star & checks/*.star
    |-- shac_check           -> shac check [--json-output] + shac test -> structured SARIF/JSON findings
+   |-- shac_test            -> shac test [--json-output] [--only/--skip] [paths] -> Starlark TDD JSON results
    |-- shac_fix             -> converged shac fix [--json-output] -> remaining findings + git diff --stat
    |-- shac_author_rule     -> add-only AST lock + sandbox TDD + surgical byte/dir rollback
+   |-- shac_sync_docs       -> marker-delimited AGENTS.md / design doc runtime capability sync & drift check
    `-- shac_binary_cutover  -> (opt-in Nix extra, disabled by default)
        |
        v

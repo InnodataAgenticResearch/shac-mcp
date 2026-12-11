@@ -51,6 +51,22 @@ def TestOneInput(data: bytes) -> None:
         },
         _noop_runner,
     )
+    dispatch_tool_call(
+        "shac_test",
+        {
+            "only": [fdp.ConsumeUnicodeNoSurrogates(24)],
+            "paths": [fdp.ConsumeUnicodeNoSurrogates(32)],
+        },
+        _noop_runner,
+    )
+    dispatch_tool_call(
+        "shac_sync_docs",
+        {
+            "agents_file": fdp.ConsumeUnicodeNoSurrogates(32),
+            "check_only": True,
+        },
+        _noop_runner,
+    )
     serve_stdio(
         io.StringIO(text + "\n"),
         io.StringIO(),
