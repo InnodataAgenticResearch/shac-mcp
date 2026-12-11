@@ -13,6 +13,7 @@
    ├── shac_check           -> shac check [--json-output] [--all] [--no-untracked] [--diff-base] [--fail-level] [--only/--skip] [--var] [paths] + shac test [--json-output] -> structured SARIF/JSON findings
    ├── shac_test            -> shac test [--json-output] [--only/--skip] [--var] [paths] -> Starlark TDD JSON results
    ├── shac_fix             -> converged shac fix [--json-output] (formatters + fixers) -> remaining SARIF findings + git diff --stat
+   ├── shac_converge        -> staged applyReplacements + multi-pass shac fix/fmt/check + affected_lines() -> atomic working-tree promotion
    ├── shac_author_rule     -> add-only rule lock + dry-run proof + auto-undo repo gate
    ├── shac_sync_docs       -> marker-delimited AGENTS.md / design doc runtime capability sync & drift check
    └── shac_binary_cutover  -> (optional Nix extra, disabled by default)

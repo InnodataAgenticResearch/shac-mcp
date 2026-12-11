@@ -3,7 +3,7 @@
 """
 Native Shac MCP (Model Context Protocol) Stdio Server (`shac-mcp`).
 
-Exposes 7 tools over JSON-RPC 2.0 newline-delimited stdio (`2024-11-05`):
+Exposes 8 tools over JSON-RPC 2.0 newline-delimited stdio (`2024-11-05`):
 1. `shac_list_rules`: Parse `shac.star` and `checks/*.star` to inventory all registered
    checks, docstrings, source files, and unit-test parity in `checks/*_test.star`.
 2. `shac_check`: Run `shac check` and `shac test`, parsing per-check status, durations,
@@ -11,11 +11,14 @@ Exposes 7 tools over JSON-RPC 2.0 newline-delimited stdio (`2024-11-05`):
 3. `shac_test`: Run `shac test` directly with `--only`/`--skip`/`--var` and scoped `*_test.star`
    paths for fast Starlark check-authoring TDD loops.
 4. `shac_fix`: Run converged `shac fix` (formatters + fixers + remaining findings) and return diff.
-5. `shac_author_rule`: Self-author a new Starlark policy rule gated by the Monotonic
+5. `shac_converge`: Stage agent-proposed file edits and span replacements in an isolated copy and
+   run a bounded multi-pass `shac fix` + `shac fmt` + diff-scoped `shac check` convergence loop
+   with `affected_lines` mapping before promoting converged results to the working tree.
+6. `shac_author_rule`: Self-author a new Starlark policy rule gated by the Monotonic
    Authority Invariant and ephemeral sandbox TDD verification (`testing.run`).
-6. `shac_sync_docs`: Synchronize or drift-check marker-delimited runtime capability maps in
+7. `shac_sync_docs`: Synchronize or drift-check marker-delimited runtime capability maps in
    `AGENTS.md` and architecture/design docs against live Starlark checks and `shac.textproto`.
-7. `shac_binary_cutover`: Execute the 5-stage transactional Nix binary cutover harness
+8. `shac_binary_cutover`: Execute the 5-stage transactional Nix binary cutover harness
    with shadow contract probing, watchdog verification, and automatic rollback.
 """
 
@@ -25,8 +28,10 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
@@ -79,6 +84,9 @@ _TEXTPROTO_MIN_VER_RE = re.compile(r'^\s*min_shac_version\s*:\s*"([^"]+)"', re.M
 _TEXTPROTO_ALLOW_NET_RE = re.compile(r"^\s*allow_network\s*:\s*(true|false)\b", re.MULTILINE)
 _TEXTPROTO_BLOCK_RE = re.compile(r"\b(vars|passthrough_env)\s*:\s*\[(.*?)\]", re.DOTALL)
 _TEXTPROTO_NAME_RE = re.compile(r'\bname\s*:\s*"([^"]+)"')
+_DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_PROTECTED_CONVERGE_EXACT = frozenset({"shac.star", "shac.textproto"})
+_PROTECTED_CONVERGE_TOPS = frozenset({"checks", ".git", ".github"})
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
@@ -368,6 +376,89 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "description": (
                         "Verify docs match live runtime capabilities without writing files."
                     ),
+                },
+            },
+        },
+    },
+    {
+        "name": "shac_converge",
+        "description": (
+            "Stage agent-proposed file edits and/or 1-indexed span replacements in an isolated "
+            "workspace copy, run a bounded multi-pass `shac fix` + `shac fmt` + diff-scoped "
+            "`shac check` convergence loop with `ctx.scm.affected_lines()` diff mapping, and "
+            "promote files to the live working tree only after deterministic convergence."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_dir": {
+                    "type": "string",
+                    "description": "Path to repository root containing shac.star (default: '.').",
+                },
+                "proposed_files": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": (
+                        "Optional mapping of relative file paths to full proposed file contents "
+                        "staged prior to running `shac fix` and formatters."
+                    ),
+                },
+                "replacements": {
+                    "type": "array",
+                    "description": (
+                        "Optional 1-indexed span replacements applied deterministically via "
+                        "`applyReplacements` semantics (`start_line=0` replaces the whole file; "
+                        "`end_col=0` spans through end-of-line)."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": {"type": "string"},
+                            "start_line": {"type": "integer"},
+                            "start_col": {"type": "integer"},
+                            "end_line": {"type": "integer"},
+                            "end_col": {"type": "integer"},
+                            "replacement": {"type": "string"},
+                            "check": {"type": "string"},
+                        },
+                        "required": ["file", "replacement"],
+                    },
+                },
+                "max_passes": {
+                    "type": "integer",
+                    "description": "Maximum fix/fmt/check passes to execute (1..10, default: 3).",
+                },
+                "apply_to_working_tree": {
+                    "type": "boolean",
+                    "description": (
+                        "Promote converged files into the live working tree (default: true; "
+                        "set false for dry-run staging preview)."
+                    ),
+                },
+                "commit_partial": {
+                    "type": "boolean",
+                    "description": (
+                        "Promote partially fixed files even when unfixable findings remain "
+                        "(default: false — live working tree stays untouched on failure)."
+                    ),
+                },
+                "all_files": {"type": "boolean"},
+                "no_untracked": {"type": "boolean"},
+                "diff_base": {"type": "string"},
+                "fail_level": {
+                    "type": "string",
+                    "enum": ["notice", "warning", "error"],
+                },
+                "fix_level": {
+                    "type": "string",
+                    "enum": ["notice", "warning", "error"],
+                },
+                "only": {"type": "array", "items": {"type": "string"}},
+                "skip": {"type": "array", "items": {"type": "string"}},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "vars": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
                 },
             },
         },
@@ -1020,6 +1111,444 @@ def run_shac_test(
     }
 
 
+def _parse_span_int(
+    raw: Any,
+    *,
+    field: str,
+    default: int,
+    min_val: int,
+) -> tuple[bool, int, str]:
+    if raw is None:
+        return True, default, "ok"
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < min_val:
+        return False, 0, f"Invalid {field}: expected integer >= {min_val}."
+    return True, raw, "ok"
+
+
+def apply_span_replacements(
+    content: str,
+    edits: Sequence[Mapping[str, Any]],
+) -> tuple[bool, str, str]:
+    """Apply 1-indexed span replacements using `shac` `applyReplacements` ordering & tie-breaks."""
+    if not edits:
+        return True, content, "ok"
+
+    lines = content.splitlines(keepends=True)
+    line_starts: list[int] = []
+    line_body_lens: list[int] = []
+    offset = 0
+    for ln in lines:
+        line_starts.append(offset)
+        line_body_lens.append(len(ln.rstrip("\r\n")))
+        offset += len(ln)
+
+    norm_edits: list[tuple[int, int, int, str, str]] = []
+    for edit in edits:
+        repl = edit.get("replacement")
+        if not isinstance(repl, str):
+            return False, "", "Invalid replacement: expected string."
+        raw_check = edit.get("check", "agent")
+        if not isinstance(raw_check, str):
+            return False, "", "Invalid check: expected string."
+        ok_sl, start_line, err_sl = _parse_span_int(
+            edit.get("start_line"),
+            field="start_line",
+            default=0,
+            min_val=0,
+        )
+        if not ok_sl:
+            return False, "", err_sl
+        if start_line == 0:
+            norm_edits.append((0, 0, len(content), raw_check, repl))
+            continue
+        if start_line > len(lines):
+            return (
+                False,
+                "",
+                f"Invalid start_line {start_line}: out of range for {len(lines)}-line file.",
+            )
+        ok_sc, start_col, err_sc = _parse_span_int(
+            edit.get("start_col"),
+            field="start_col",
+            default=1,
+            min_val=1,
+        )
+        if not ok_sc:
+            return False, "", err_sc
+        ok_el, end_line, err_el = _parse_span_int(
+            edit.get("end_line"),
+            field="end_line",
+            default=start_line,
+            min_val=1,
+        )
+        if not ok_el:
+            return False, "", err_el
+        ok_ec, end_col, err_ec = _parse_span_int(
+            edit.get("end_col"),
+            field="end_col",
+            default=0,
+            min_val=0,
+        )
+        if not ok_ec:
+            return False, "", err_ec
+        if end_line > len(lines):
+            return (
+                False,
+                "",
+                f"Invalid end_line {end_line}: out of range for {len(lines)}-line file.",
+            )
+        if start_col > line_body_lens[start_line - 1] + 1:
+            return (
+                False,
+                "",
+                f"Invalid start_col {start_col}: out of range on line {start_line}.",
+            )
+        start_off = line_starts[start_line - 1] + (start_col - 1)
+        if end_col == 0:
+            end_off = line_starts[end_line - 1] + len(lines[end_line - 1])
+        else:
+            if end_col > len(lines[end_line - 1]) + 1:
+                return (
+                    False,
+                    "",
+                    f"Invalid end_col {end_col}: out of range on line {end_line}.",
+                )
+            end_off = line_starts[end_line - 1] + (end_col - 1)
+        if end_off < start_off:
+            return False, "", "Invalid span: end position precedes start position."
+        norm_edits.append((1, start_off, end_off, raw_check, repl))
+
+    norm_edits.sort()
+    accepted: list[tuple[int, int, str]] = []
+    for _kind, s_off, e_off, _chk, repl in norm_edits:
+        if accepted:
+            prev_s, prev_e, prev_r = accepted[-1]
+            if (s_off, e_off, repl) == (prev_s, prev_e, prev_r):
+                continue
+            if s_off < prev_e or (s_off == prev_s and e_off == prev_e):
+                return False, "", "Conflicting overlapping replacements detected."
+        accepted.append((s_off, e_off, repl))
+
+    chunks: list[str] = []
+    cursor = 0
+    for s_off, e_off, repl in accepted:
+        chunks.append(content[cursor:s_off])
+        chunks.append(repl)
+        cursor = e_off
+    chunks.append(content[cursor:])
+    return True, "".join(chunks), "ok"
+
+
+def parse_affected_lines_diff(diff_text: str) -> dict[str, list[dict[str, Any]]]:
+    """Parse unified `git diff -U0` output into `{filepath: [{'line': int, 'content': str}]}`."""
+    affected: dict[str, list[dict[str, Any]]] = {}
+    current_file = ""
+    next_line: int | None = None
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("+++ "):
+            header_path = raw_line[4:].strip()
+            next_line = None
+            if header_path == "/dev/null":
+                current_file = ""
+            else:
+                current_file = header_path[2:] if header_path.startswith("b/") else header_path
+        elif raw_line.startswith("@@ "):
+            m_hunk = _DIFF_HUNK_RE.match(raw_line)
+            if m_hunk and current_file:
+                count = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+                next_line = int(m_hunk.group(1)) if count > 0 else None
+            else:
+                next_line = None
+        elif next_line is not None and raw_line.startswith("+"):
+            affected.setdefault(current_file, []).append(
+                {"line": next_line, "content": raw_line[1:]}
+            )
+            next_line += 1
+    return affected
+
+
+def _validate_converge_target_path(repo_root: Path, raw_path: str) -> tuple[bool, str, str]:
+    """Validate an agent-proposed converge file path against traversal, symlinks, & policy locks."""
+    val = raw_path.strip()
+    if (
+        not val
+        or val.startswith("-")
+        or any(unicodedata.category(ch).startswith("C") for ch in val)
+    ):
+        return False, "", f"Invalid converge path '{raw_path}': non-empty printable path required."
+    candidate = Path(val)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return False, "", f"Invalid converge path '{raw_path}': must be confined to repo_dir."
+    cur = repo_root
+    for part in candidate.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return (
+                False,
+                "",
+                f"Authority violation: converge path '{raw_path}' traverses or targets a symlink.",
+            )
+    rel_posix = candidate.as_posix()
+    if rel_posix in _PROTECTED_CONVERGE_EXACT or candidate.parts[0] in _PROTECTED_CONVERGE_TOPS:
+        return (
+            False,
+            "",
+            (
+                f"Authority violation: '{rel_posix}' is a protected policy, git, or workflow "
+                "path (use shac_author_rule to add tested Starlark checks)."
+            ),
+        )
+    if (repo_root / candidate).is_dir():
+        return False, "", f"Invalid converge path '{rel_posix}': target is an existing directory."
+    return True, rel_posix, "ok"
+
+
+def _snapshot_workspace_files(root: Path) -> dict[str, bytes]:
+    snap: dict[str, bytes] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames if d != ".git" and not (Path(dirpath) / d).is_symlink()
+        )
+        for fname in sorted(filenames):
+            fpath = Path(dirpath) / fname
+            if not fpath.is_symlink():
+                snap[fpath.relative_to(root).as_posix()] = fpath.read_bytes()
+    return snap
+
+
+def run_shac_converge(
+    repo_root: Path,
+    runner: CommandRunner,
+    *,
+    proposed_files: Mapping[str, str] | None = None,
+    replacements: Sequence[Mapping[str, Any]] | None = None,
+    max_passes: int = 3,
+    apply_to_working_tree: bool = True,
+    commit_partial: bool = False,
+    all_files: bool = False,
+    no_untracked: bool = False,
+    diff_base: str = "",
+    fail_level: str = "",
+    fix_level: str = "",
+    only: Sequence[str] = (),
+    skip: Sequence[str] = (),
+    paths: Sequence[str] = (),
+    vars: Mapping[str, str] | None = None,
+    shac_bin: str | None = None,
+) -> dict[str, Any]:
+    """Stage edits & run a multi-pass `shac fix` + `shac fmt` + `shac check` convergence loop."""
+    if (
+        isinstance(max_passes, bool)
+        or not isinstance(max_passes, int)
+        or not (1 <= max_passes <= 10)
+    ):
+        return {"ok": False, "error": "Invalid max_passes: expected integer between 1 and 10."}
+
+    norm_proposed: dict[str, str] = {}
+    for raw_rel, content in (proposed_files or {}).items():
+        p_ok, clean_rel, p_err = _validate_converge_target_path(repo_root, raw_rel)
+        if not p_ok:
+            return {"ok": False, "error": p_err}
+        norm_proposed[clean_rel] = content
+
+    grouped_repls: dict[str, list[Mapping[str, Any]]] = {}
+    for item in replacements or ():
+        raw_file = item.get("file")
+        if not isinstance(raw_file, str):
+            return {"ok": False, "error": "Invalid replacement entry: 'file' must be a string."}
+        r_ok, clean_rel, r_err = _validate_converge_target_path(repo_root, raw_file)
+        if not r_ok:
+            return {"ok": False, "error": r_err}
+        if clean_rel not in norm_proposed and not (repo_root / clean_rel).is_file():
+            return {
+                "ok": False,
+                "error": f"Replacement target '{clean_rel}' does not exist in repository.",
+            }
+        grouped_repls.setdefault(clean_rel, []).append(item)
+
+    active_shac = shac_bin or resolve_shac_bin()
+    probe_ok, _probe_cmd, probe_err = _build_shac_command(
+        shac_bin=active_shac,
+        subcommand="fix",
+        repo_root=repo_root,
+        json_output=repo_root / "probe.sarif",
+        all_files=all_files,
+        no_untracked=no_untracked,
+        diff_base=diff_base,
+        fail_level=fail_level,
+        fix_level=fix_level,
+        only=only,
+        skip=skip,
+        paths=paths,
+        vars=vars,
+    )
+    if not probe_ok:
+        return {"ok": False, "error": probe_err}
+
+    before_live = _snapshot_workspace_files(repo_root)
+
+    with tempfile.TemporaryDirectory(prefix="shac-mcp-converge-") as tmp_dir:
+        tmp_base = Path(tmp_dir)
+        stage_root = tmp_base / "stage"
+        shutil.copytree(repo_root, stage_root, symlinks=True)
+
+        for rel_path, new_text in sorted(norm_proposed.items()):
+            staged_file = stage_root / rel_path
+            staged_file.parent.mkdir(parents=True, exist_ok=True)
+            staged_file.write_text(new_text, encoding="utf-8")
+
+        for rel_path, file_edits in sorted(grouped_repls.items()):
+            staged_file = stage_root / rel_path
+            cur_text = staged_file.read_text(encoding="utf-8")
+            ap_ok, updated_text, ap_err = apply_span_replacements(cur_text, file_edits)
+            if not ap_ok:
+                return {"ok": False, "error": f"{rel_path}: {ap_err}"}
+            staged_file.write_text(updated_text, encoding="utf-8")
+
+        effective_paths = (
+            list(paths)
+            if paths
+            else (
+                sorted(set(norm_proposed) | set(grouped_repls))
+                if (norm_proposed or grouped_repls) and not all_files
+                else []
+            )
+        )
+
+        passes: list[dict[str, Any]] = []
+        final_checks: list[dict[str, Any]] = []
+        final_findings: list[dict[str, Any]] = []
+        stderr_parts: list[str] = []
+        converged = False
+
+        for pass_idx in range(1, max_passes + 1):
+            pre_pass = _snapshot_workspace_files(stage_root)
+            fix_sarif = tmp_base / f"fix_{pass_idx}.sarif"
+            check_sarif = tmp_base / f"check_{pass_idx}.sarif"
+
+            _, fix_cmd, _ = _build_shac_command(
+                shac_bin=active_shac,
+                subcommand="fix",
+                repo_root=stage_root,
+                json_output=fix_sarif,
+                all_files=all_files,
+                no_untracked=no_untracked,
+                diff_base=diff_base,
+                fail_level=fail_level,
+                fix_level=fix_level,
+                only=only,
+                skip=skip,
+                paths=effective_paths,
+                vars=vars,
+            )
+            fix_res = runner(fix_cmd, stage_root)
+
+            fmt_cmd = [active_shac, "fmt"]
+            if all_files:
+                fmt_cmd.append("--all")
+            if effective_paths:
+                fmt_cmd.extend(["--", *effective_paths])
+            fmt_res = runner(fmt_cmd, stage_root)
+            fmt_combined = f"{fmt_res.stdout}\n{fmt_res.stderr}".strip()
+            fmt_ok = fmt_res.returncode == 0 or "no checks to run" in fmt_combined.lower()
+            if not fmt_ok and fmt_combined:
+                stderr_parts.append(fmt_combined)
+
+            _, check_cmd, _ = _build_shac_command(
+                shac_bin=active_shac,
+                subcommand="check",
+                repo_root=stage_root,
+                json_output=check_sarif,
+                all_files=all_files,
+                no_untracked=no_untracked,
+                diff_base=diff_base,
+                fail_level=fail_level,
+                only=only,
+                skip=skip,
+                paths=effective_paths,
+                vars=vars,
+            )
+            check_res = runner(check_cmd, stage_root)
+            if check_res.stderr.strip():
+                stderr_parts.append(check_res.stderr.strip())
+
+            final_checks, text_findings = parse_shac_output(
+                f"{check_res.stdout}\n{check_res.stderr}"
+            )
+            final_findings = (
+                parse_sarif_findings(check_sarif.read_text(encoding="utf-8"))
+                if check_sarif.is_file()
+                else text_findings
+            )
+
+            post_pass = _snapshot_workspace_files(stage_root)
+            changed_in_pass = sorted(
+                k
+                for k in (pre_pass.keys() | post_pass.keys())
+                if pre_pass.get(k) != post_pass.get(k)
+            )
+            passes.append(
+                {
+                    "pass": pass_idx,
+                    "fix_returncode": fix_res.returncode,
+                    "fmt_returncode": 0 if fmt_ok else fmt_res.returncode,
+                    "check_returncode": check_res.returncode,
+                    "finding_count": len(final_findings),
+                    "files_changed": changed_in_pass,
+                }
+            )
+
+            if check_res.returncode == 0 and fmt_ok:
+                converged = True
+                break
+            if not changed_in_pass:
+                break
+
+        diff_target = diff_base.strip() if diff_base.strip() else "HEAD"
+        diff_res = runner(["git", "diff", "-U0", diff_target], stage_root)
+        if diff_res.returncode != 0 and not diff_base.strip():
+            diff_res = runner(["git", "diff", "-U0"], stage_root)
+        affected_lines = parse_affected_lines_diff(diff_res.stdout)
+        affected_sets: dict[str, set[int]] = {
+            fp: {int(row["line"]) for row in rows} for fp, rows in affected_lines.items()
+        }
+        for finding in final_findings:
+            fp = str(finding.get("filepath") or "")
+            ln = int(finding.get("line") or 0)
+            finding["on_affected_line"] = bool(fp and ln > 0 and ln in affected_sets.get(fp, set()))
+
+        final_stage = _snapshot_workspace_files(stage_root)
+        changed_files = sorted(
+            k
+            for k in (before_live.keys() | final_stage.keys())
+            if before_live.get(k) != final_stage.get(k)
+        )
+        promoted = False
+        if apply_to_working_tree and (converged or commit_partial):
+            for rel_path in changed_files:
+                dest = repo_root / rel_path
+                if rel_path in final_stage:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(final_stage[rel_path])
+                else:
+                    dest.unlink(missing_ok=True)
+            promoted = True
+
+    return {
+        "ok": converged,
+        "converged": converged,
+        "applied_to_working_tree": promoted,
+        "passes_run": len(passes),
+        "max_passes": max_passes,
+        "changed_files": changed_files,
+        "affected_lines": affected_lines,
+        "passes": passes,
+        "checks": final_checks,
+        "findings": final_findings,
+        "stderr": "\n".join(stderr_parts),
+    }
+
+
 def parse_shac_textproto(repo_root: Path) -> dict[str, Any]:
     """Extract runtime configuration metadata from `shac.textproto` when present."""
     cfg_path = repo_root / "shac.textproto"
@@ -1461,6 +1990,40 @@ def dispatch_tool_call(
             agents_file=raw_agents or "AGENTS.md",
             design_file=raw_design,
             check_only=bool(arguments.get("check_only", False)),
+        )
+        return not bool(res["ok"]), res
+
+    if name == "shac_converge":
+        common_ok, common_opts, common_err = _parse_common_cli_args(arguments)
+        if not common_ok:
+            return True, {"ok": False, "error": common_err}
+        fix_ok, fix_level, fix_err = _extract_str_arg(arguments, "fix_level")
+        if not fix_ok:
+            return True, {"ok": False, "error": fix_err}
+        prop_ok, prop_map, prop_err = _extract_str_dict_arg(arguments, "proposed_files")
+        if not prop_ok:
+            return True, {"ok": False, "error": prop_err}
+        raw_repls = arguments.get("replacements")
+        if raw_repls is None:
+            repl_list: list[dict[str, Any]] = []
+        elif isinstance(raw_repls, list) and all(isinstance(x, dict) for x in raw_repls):
+            repl_list = list(raw_repls)
+        else:
+            return True, {"ok": False, "error": "Invalid replacements: expected list of objects."}
+        raw_max = arguments.get("max_passes", 3)
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int):
+            return True, {"ok": False, "error": "Invalid max_passes: expected integer."}
+        res = run_shac_converge(
+            repo_root,
+            runner,
+            proposed_files=prop_map,
+            replacements=repl_list,
+            max_passes=raw_max,
+            apply_to_working_tree=bool(arguments.get("apply_to_working_tree", True)),
+            commit_partial=bool(arguments.get("commit_partial", False)),
+            **common_opts,
+            fix_level=fix_level,
+            shac_bin=shac_bin,
         )
         return not bool(res["ok"]), res
 
