@@ -38,17 +38,23 @@
   ],
   "packageRules": [
     {
-      "description": "Group lockstep Nix, upstream shac, Python, and GitHub Action updates into one atomic PR",
+      "description": "Group lockstep Nix, upstream shac, Docs npm, and Python updates into one atomic PR",
       "matchManagers": [
         "nix",
         "npm",
         "pep621",
         "pip_requirements",
-        "github-actions",
         "custom.regex"
       ],
       "groupName": "lockstep-toolchain-and-deps",
       "automerge": true
+    },
+    {
+      "description": "Disable automated GitHub Actions workflow edits (protected by automated_pr_blast_radius)",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "enabled": false
     },
     {
       "description": "Require human review on major semver jumps",
@@ -68,7 +74,6 @@
       "nix/shac.nix",
       "docs/package.json",
       "docs/package-lock.json",
-      "shac.textproto",
       "examples/starter/shac.textproto",
       "pyproject.toml",
       "uv.lock",
