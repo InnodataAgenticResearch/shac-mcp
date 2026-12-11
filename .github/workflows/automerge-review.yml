@@ -87,21 +87,25 @@ jobs:
         if: steps.meta.outputs.pr_number != ''
         run: |
           set -euo pipefail
+          git fetch --no-tags origin main:refs/remotes/origin/main
           CANDIDATE="$(nix build .#shac-mcp --no-link --print-out-paths)"
           "${CANDIDATE}/bin/shac-mcp" --help >/dev/null
           "${CANDIDATE}/bin/shac-cutover-harness" --help >/dev/null
-          RESP="$(printf '%s\n%s\n' \
+          RESP="$(printf '%s\n%s\n%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
-            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shac_check","arguments":{"all_files":true,"run_tests":true,"vars":{"automated_pr":"true"}}}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shac_check","arguments":{"all_files":false,"diff_base":"origin/main","no_untracked":true,"run_tests":false,"vars":{"automated_pr":"true"}}}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shac_check","arguments":{"all_files":true,"no_untracked":true,"run_tests":true}}}' \
             | nix develop -c "${CANDIDATE}/bin/shac-mcp")"
           printf '%s\n' "${RESP}" | python3 -c '
           import json, sys
           lines = [json.loads(l) for l in sys.stdin if l.strip()]
-          call_res = lines[-1]["result"]
-          payload = json.loads(call_res["content"][0]["text"])
-          if call_res.get("isError") or not payload.get("ok"):
-              print(json.dumps(payload, indent=2), file=sys.stderr)
-              sys.exit(1)
+          assert len(lines) == 3, lines
+          for call_msg in lines[1:]:
+              call_res = call_msg["result"]
+              payload = json.loads(call_res["content"][0]["text"])
+              if call_res.get("isError") or not payload.get("ok"):
+                  print(json.dumps(payload, indent=2), file=sys.stderr)
+                  sys.exit(1)
           '
           echo "policy_ok=true" >> "${GITHUB_OUTPUT}"
 

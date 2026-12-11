@@ -56,6 +56,50 @@ CANDIDATE_OUT="$(nix build .#shac-mcp --no-link --print-out-paths)"
 "${CANDIDATE_OUT}/bin/shac-mcp" --help >/dev/null
 "${CANDIDATE_OUT}/bin/shac-cutover-harness" --help >/dev/null
 
-# Deterministic policy-as-test & automated-PR blast-radius gate
+# Recompute docs npmDeps hash in flake.nix when docs/package-lock.json changes
+if ! nix build .#docs --no-link >/dev/null 2>build_docs.err; then
+	python3 - <<'PY'
+import pathlib, re
+p = pathlib.Path("flake.nix")
+fake = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+updated, count = re.subn(
+    r'(npmDeps\s*=\s*pkgs\.fetchNpmDeps\s*\{[^}]*?\bhash\s*=\s*)"sha256-[^"]+"',
+    rf'\1"{fake}"',
+    p.read_text(encoding="utf-8"),
+    count=1,
+    flags=re.DOTALL,
+)
+if count != 1:
+    raise SystemExit("Failed to set placeholder npmDeps hash in flake.nix")
+p.write_text(updated, encoding="utf-8")
+PY
+	nix build .#docs --no-link >/dev/null 2>build_docs.err || true
+	DOCS_HASH="$(sed -n 's/.*got:[[:space:]]*\(sha256-[A-Za-z0-9+/=]*\).*/\1/p' build_docs.err | tail -n 1)"
+	if [[ -z "${DOCS_HASH}" ]]; then
+		cat build_docs.err >&2
+		rm -f build_docs.err
+		exit 1
+	fi
+	python3 - "${DOCS_HASH}" <<'PY'
+import pathlib, re, sys
+new_hash = sys.argv[1]
+p = pathlib.Path("flake.nix")
+updated, count = re.subn(
+    r'(npmDeps\s*=\s*pkgs\.fetchNpmDeps\s*\{[^}]*?\bhash\s*=\s*)"sha256-[^"]+"',
+    rf'\1"{new_hash}"',
+    p.read_text(encoding="utf-8"),
+    count=1,
+    flags=re.DOTALL,
+)
+if count != 1:
+    raise SystemExit("Failed to update npmDeps hash in flake.nix")
+p.write_text(updated, encoding="utf-8")
+PY
+	nix build .#docs --no-link >/dev/null
+fi
+rm -f build_docs.err
+
+# Deterministic policy-as-test & automated-PR blast-radius gate (diff-scoped for automated_pr=true)
 nix develop -c shac test
-nix develop -c shac check --all --var=automated_pr=true
+nix develop -c shac check --diff-base=HEAD --var=automated_pr=true
+nix develop -c shac check --all
