@@ -56,13 +56,16 @@ jobs:
 
       - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
 
-      - name: Run self-hosted Renovate with Mic92/nix-update + shac-mcp post-upgrade gate
-        uses: renovatebot/github-action@0f8f1d776438c9c3eac685549bef128e74fc332d # v48.0.2
+      - name: Run self-hosted Renovate on Nix-enabled host with shac-mcp post-upgrade gate
         env:
           LOG_LEVEL: info
+          RENOVATE_TOKEN: ${{ steps.auth.outputs.token }}
           RENOVATE_REPOSITORIES: ${{ github.repository }}
-          RENOVATE_DRY_RUN: ${{ inputs.dry_run }}
           RENOVATE_ALLOWED_COMMANDS: '["^bash scripts/renovate_post_upgrade\\.sh$"]'
-        with:
-          token: ${{ steps.auth.outputs.token }}
-          mount-docker-socket: false
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${DRY_RUN_INPUT}" ]]; then
+            export RENOVATE_DRY_RUN="${DRY_RUN_INPUT}"
+          fi
+          nix shell --inputs-from . nixpkgs#renovate nixpkgs#nodejs_22 nixpkgs#git -c renovate

@@ -2218,3 +2218,47 @@ def test_shac_sync_docs_runtime_map_idempotency_drift_and_confinement(tmp_path: 
         check_only=True,
     )
     assert live_check["ok"] is True, live_check
+
+
+def test_renovate_and_automated_pr_pipeline_invariants() -> None:
+    live_root = Path(__file__).resolve().parents[1]
+
+    script_path = live_root / "scripts" / "renovate_post_upgrade.sh"
+    script_text = script_path.read_text(encoding="utf-8")
+    assert "--commit-lock-file=false" not in script_text
+    assert "experimental-features = nix-command flakes" in script_text
+    assert '"shac.textproto"' not in script_text
+    syntax_check = default_command_runner(["bash", "-n", str(script_path)], live_root)
+    assert syntax_check.returncode == 0, syntax_check.stderr
+
+    renovate_cfg = json.loads((live_root / "renovate.json").read_text(encoding="utf-8"))
+    file_filters = set(renovate_cfg["postUpgradeTasks"]["fileFilters"])
+    assert {
+        "flake.nix",
+        "flake.lock",
+        "nix/shac.nix",
+        "docs/package.json",
+        "docs/package-lock.json",
+    }.issubset(file_filters)
+    assert "shac.textproto" not in file_filters
+
+    pkg_rules = renovate_cfg["packageRules"]
+    lockstep_rules = [r for r in pkg_rules if r.get("groupName") == "lockstep-toolchain-and-deps"]
+    assert len(lockstep_rules) == 1
+    assert "github-actions" not in lockstep_rules[0]["matchManagers"]
+    gha_disabled = [
+        r
+        for r in pkg_rules
+        if r.get("matchManagers") == ["github-actions"] and r.get("enabled") is False
+    ]
+    assert len(gha_disabled) == 1
+
+    renovate_wf = (live_root / ".github" / "workflows" / "renovate.yml").read_text(
+        encoding="utf-8",
+    )
+    assert "renovatebot/github-action" not in renovate_wf
+    assert "RENOVATE_ALLOWED_COMMANDS" in renovate_wf
+    assert "renovate_post_upgrade" in renovate_wf
+
+    dependabot_yml = (live_root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    assert dependabot_yml.count("open-pull-requests-limit: 0") >= 2
