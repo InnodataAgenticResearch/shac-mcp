@@ -3,15 +3,19 @@
 """
 Native Shac MCP (Model Context Protocol) Stdio Server (`shac-mcp`).
 
-Exposes 5 tools over JSON-RPC 2.0 newline-delimited stdio (`2024-11-05`):
+Exposes 7 tools over JSON-RPC 2.0 newline-delimited stdio (`2024-11-05`):
 1. `shac_list_rules`: Parse `shac.star` and `checks/*.star` to inventory all registered
    checks, docstrings, source files, and unit-test parity in `checks/*_test.star`.
 2. `shac_check`: Run `shac check` and `shac test`, parsing per-check status, durations,
    and finding diagnostics into structured JSON.
-3. `shac_fix`: Run converged `shac fix` (formatters + fixers + remaining findings) and return diff.
-4. `shac_author_rule`: Self-author a new Starlark policy rule gated by the Monotonic
+3. `shac_test`: Run `shac test` directly with `--only`/`--skip`/`--var` and scoped `*_test.star`
+   paths for fast Starlark check-authoring TDD loops.
+4. `shac_fix`: Run converged `shac fix` (formatters + fixers + remaining findings) and return diff.
+5. `shac_author_rule`: Self-author a new Starlark policy rule gated by the Monotonic
    Authority Invariant and ephemeral sandbox TDD verification (`testing.run`).
-5. `shac_binary_cutover`: Execute the 5-stage transactional Nix binary cutover harness
+6. `shac_sync_docs`: Synchronize or drift-check marker-delimited runtime capability maps in
+   `AGENTS.md` and architecture/design docs against live Starlark checks and `shac.textproto`.
+7. `shac_binary_cutover`: Execute the 5-stage transactional Nix binary cutover harness
    with shadow contract probing, watchdog verification, and automatic rollback.
 """
 
@@ -65,6 +69,16 @@ _SARIF_LEVEL_MAP: dict[str, str] = {
     "error": "error",
 }
 _VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+RUNTIME_MAP_BEGIN_MARKER = "<!-- BEGIN SHAC_RUNTIME_MAP -->"
+RUNTIME_MAP_END_MARKER = "<!-- END SHAC_RUNTIME_MAP -->"
+_RUNTIME_MAP_SECTION_RE = re.compile(
+    re.escape(RUNTIME_MAP_BEGIN_MARKER) + r".*?" + re.escape(RUNTIME_MAP_END_MARKER),
+    re.DOTALL,
+)
+_TEXTPROTO_MIN_VER_RE = re.compile(r'^\s*min_shac_version\s*:\s*"([^"]+)"', re.MULTILINE)
+_TEXTPROTO_ALLOW_NET_RE = re.compile(r"^\s*allow_network\s*:\s*(true|false)\b", re.MULTILINE)
+_TEXTPROTO_BLOCK_RE = re.compile(r"\b(vars|passthrough_env)\s*:\s*\[(.*?)\]", re.DOTALL)
+_TEXTPROTO_NAME_RE = re.compile(r'\bname\s*:\s*"([^"]+)"')
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
@@ -149,6 +163,49 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                         "Optional runtime variable overrides passed as `--var=key=value` "
                         "(variables must be declared in shac.textproto, e.g. automated_pr=true)."
                     ),
+                },
+            },
+        },
+    },
+    {
+        "name": "shac_test",
+        "description": (
+            "Execute `shac test` directly via `--json-output` with optional `--only`/`--skip` "
+            "globs, `--var` overrides, and scoped `checks/*_test.star` paths for fast "
+            "Starlark check-authoring TDD."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_dir": {
+                    "type": "string",
+                    "description": "Path to repository root containing shac.star (default: '.').",
+                },
+                "only": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Allowlist of test names or '*' glob patterns to run.",
+                },
+                "skip": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Denylist of test names or '*' glob patterns to skip.",
+                },
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional relative `*_test.star` file or directory paths.",
+                },
+                "vars": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": (
+                        "Optional runtime variable overrides passed as `--var=key=value`."
+                    ),
+                },
+                "quiet": {
+                    "type": "boolean",
+                    "description": "Pass --quiet to suppress passing test completion lines.",
                 },
             },
         },
@@ -277,6 +334,42 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "positive_fixtures",
                 "negative_fixtures",
             ],
+        },
+    },
+    {
+        "name": "shac_sync_docs",
+        "description": (
+            "Synchronize (or drift-check with `check_only: true`) marker-delimited runtime "
+            "capability maps in `AGENTS.md` and optional design/architecture Markdown docs "
+            "from live `shac.textproto`, `shac.star`, `checks/*.star`, and `checks/*_test.star`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_dir": {
+                    "type": "string",
+                    "description": "Path to repository root containing shac.star (default: '.').",
+                },
+                "agents_file": {
+                    "type": "string",
+                    "description": (
+                        "Relative Markdown path for agent instructions (default: 'AGENTS.md')."
+                    ),
+                },
+                "design_file": {
+                    "type": "string",
+                    "description": (
+                        "Optional relative Markdown path "
+                        "(e.g. 'docs/ARCHITECTURE.md' or 'doc/design.md')."
+                    ),
+                },
+                "check_only": {
+                    "type": "boolean",
+                    "description": (
+                        "Verify docs match live runtime capabilities without writing files."
+                    ),
+                },
+            },
         },
     },
     {
@@ -844,6 +937,288 @@ def run_shac_fix(
     }
 
 
+def _build_shac_test_command(
+    *,
+    shac_bin: str,
+    repo_root: Path,
+    json_output: Path,
+    only: Sequence[str] = (),
+    skip: Sequence[str] = (),
+    paths: Sequence[str] = (),
+    vars: Mapping[str, str] | None = None,
+    quiet: bool = False,
+) -> tuple[bool, list[str], str]:
+    """Validate CLI options and build a safe `shac test` argument vector."""
+    only_ok, clean_only, only_err = _validate_filter_patterns(only, label="only")
+    if not only_ok:
+        return False, [], only_err
+    skip_ok, clean_skip, skip_err = _validate_filter_patterns(skip, label="skip")
+    if not skip_ok:
+        return False, [], skip_err
+    vars_ok, var_flags, vars_err = _validate_vars_map(vars)
+    if not vars_ok:
+        return False, [], vars_err
+    paths_ok, clean_paths, paths_err = _validate_scoped_paths(repo_root, paths)
+    if not paths_ok:
+        return False, [], paths_err
+
+    cmd = [shac_bin, "test", f"--json-output={json_output}"]
+    if quiet:
+        cmd.append("--quiet")
+    cmd.extend(f"--only={pat}" for pat in clean_only)
+    cmd.extend(f"--skip={pat}" for pat in clean_skip)
+    cmd.extend(var_flags)
+    if clean_paths:
+        cmd.extend(["--", *clean_paths])
+    return True, cmd, "ok"
+
+
+def run_shac_test(
+    repo_root: Path,
+    runner: CommandRunner,
+    *,
+    only: Sequence[str] = (),
+    skip: Sequence[str] = (),
+    paths: Sequence[str] = (),
+    vars: Mapping[str, str] | None = None,
+    quiet: bool = False,
+    shac_bin: str | None = None,
+) -> dict[str, Any]:
+    """Execute `shac test` with optional filtering and return structured JSON test results."""
+    active_shac = shac_bin or resolve_shac_bin()
+    with tempfile.TemporaryDirectory(prefix="shac-mcp-") as tmp_dir:
+        test_json_path = Path(tmp_dir) / "test.json"
+        cmd_ok, test_cmd, cmd_err = _build_shac_test_command(
+            shac_bin=active_shac,
+            repo_root=repo_root,
+            json_output=test_json_path,
+            only=only,
+            skip=skip,
+            paths=paths,
+            vars=vars,
+            quiet=quiet,
+        )
+        if not cmd_ok:
+            return {"ok": False, "error": cmd_err}
+
+        test_res = runner(test_cmd, repo_root)
+        if test_json_path.is_file():
+            test_summaries = parse_test_json(test_json_path.read_text(encoding="utf-8"))
+        else:
+            test_summaries, _ = parse_shac_output(f"{test_res.stdout}\n{test_res.stderr}")
+
+    tests_ok = test_res.returncode == 0
+    failed_count = sum(1 for item in test_summaries if item.get("status") != "passed")
+    return {
+        "ok": tests_ok,
+        "test_returncode": test_res.returncode,
+        "tests_passed": tests_ok,
+        "test_count": len(test_summaries),
+        "failed_count": failed_count,
+        "tests": test_summaries,
+        "stderr": test_res.stderr.strip(),
+    }
+
+
+def parse_shac_textproto(repo_root: Path) -> dict[str, Any]:
+    """Extract runtime configuration metadata from `shac.textproto` when present."""
+    cfg_path = repo_root / "shac.textproto"
+    if not cfg_path.is_file():
+        return {
+            "present": False,
+            "min_shac_version": "",
+            "allow_network": False,
+            "vars": [],
+            "passthrough_env": [],
+        }
+    text = cfg_path.read_text(encoding="utf-8")
+    m_ver = _TEXTPROTO_MIN_VER_RE.search(text)
+    m_net = _TEXTPROTO_ALLOW_NET_RE.search(text)
+    blocks: dict[str, list[str]] = {"vars": [], "passthrough_env": []}
+    for m_blk in _TEXTPROTO_BLOCK_RE.finditer(text):
+        kind = m_blk.group(1)
+        blocks[kind].extend(_TEXTPROTO_NAME_RE.findall(m_blk.group(2)))
+    return {
+        "present": True,
+        "min_shac_version": m_ver.group(1) if m_ver else "",
+        "allow_network": bool(m_net and m_net.group(1) == "true"),
+        "vars": sorted(set(blocks["vars"])),
+        "passthrough_env": sorted(set(blocks["passthrough_env"])),
+    }
+
+
+def _escape_table_cell(text: str) -> str:
+    parts = text.replace("|", "\\|").split("`")
+    for idx in range(0, len(parts), 2):
+        parts[idx] = parts[idx].replace("__", "\\_\\_")
+    return "`".join(parts)
+
+
+def render_runtime_map_markdown(repo_root: Path) -> tuple[str, dict[str, Any]]:
+    """Render a deterministic, markdownlint-clean runtime capability map block."""
+    cfg = parse_shac_textproto(repo_root)
+    inventory = list_shac_rules(repo_root)
+    min_ver = cfg["min_shac_version"] or "unspecified"
+    net_str = "true" if cfg["allow_network"] else "false"
+    vars_str = ", ".join(f"`{v}`" for v in cfg["vars"]) if cfg["vars"] else "none"
+    env_str = (
+        ", ".join(f"`{e}`" for e in cfg["passthrough_env"]) if cfg["passthrough_env"] else "none"
+    )
+    rules: list[dict[str, Any]] = inventory["rules"]
+    if rules:
+        rows = ["| Check | Source | Tested | Summary |", "| --- | --- | --- | --- |"]
+        for rule in rules:
+            tested = "yes" if rule["has_unit_test"] else "no"
+            summary = _escape_table_cell(str(rule["docstring"]) or "—")
+            rows.append(f"| `{rule['name']}` | `{rule['file']}` | {tested} | {summary} |")
+        rules_section = "\n".join(rows)
+    else:
+        rules_section = "_No Starlark checks registered._"
+
+    block = (
+        f"{RUNTIME_MAP_BEGIN_MARKER}\n\n"
+        "## Runtime Capability Map\n\n"
+        f"- **Minimum `shac` version (`shac.textproto`):** `{min_ver}` "
+        f"(`allow_network: {net_str}`)\n"
+        f"- **Declared runtime `vars`:** {vars_str}\n"
+        f"- **Passthrough environment:** {env_str}\n"
+        f"- **Registered Starlark checks:** {inventory['rule_count']} total "
+        f"({inventory['tested_rule_count']} unit-tested in `checks/*_test.star`)\n\n"
+        f"{rules_section}\n\n"
+        f"{RUNTIME_MAP_END_MARKER}"
+    )
+    snapshot: dict[str, Any] = {
+        "textproto": cfg,
+        "rule_count": inventory["rule_count"],
+        "tested_rule_count": inventory["tested_rule_count"],
+    }
+    return block, snapshot
+
+
+def _apply_runtime_map_block(existing_text: str, block: str) -> str:
+    if _RUNTIME_MAP_SECTION_RE.search(existing_text):
+        return _RUNTIME_MAP_SECTION_RE.sub(lambda _m: block, existing_text).rstrip() + "\n"
+    stripped = existing_text.rstrip()
+    if not stripped:
+        return f"{block}\n"
+    return f"{stripped}\n\n{block}\n"
+
+
+def _validate_markdown_doc_path(
+    repo_root: Path,
+    raw_path: str,
+    *,
+    label: str,
+) -> tuple[bool, Path, str, str]:
+    """Validate a repo-confined relative `.md` file path (blocking symlink or policy escapes)."""
+    resolved_root = repo_root.resolve()
+    val = raw_path.strip()
+    candidate = Path(val)
+    if (
+        not val
+        or val.startswith("-")
+        or candidate.is_absolute()
+        or ".." in candidate.parts
+        or candidate.suffix.lower() != ".md"
+        or candidate.parts[0].startswith(".git")
+    ):
+        return (
+            False,
+            resolved_root,
+            "",
+            (
+                f"Invalid {label} '{raw_path}': must be a relative '.md' path inside the "
+                "repository (outside .git/.github and without '..' or leading '-')."
+            ),
+        )
+    try:
+        resolved_target = (resolved_root / candidate).resolve()
+    except (OSError, ValueError):
+        return (
+            False,
+            resolved_root,
+            "",
+            f"Invalid {label} '{raw_path}': malformed or unresolvable filesystem path.",
+        )
+    if not resolved_target.is_relative_to(resolved_root):
+        return (
+            False,
+            resolved_target,
+            "",
+            f"Authority violation: {label} '{raw_path}' escapes repository root via symlink.",
+        )
+    resolved_rel = resolved_target.relative_to(resolved_root)
+    if resolved_target.suffix.lower() != ".md" or resolved_rel.parts[0].startswith(".git"):
+        return (
+            False,
+            resolved_target,
+            "",
+            (
+                f"Authority violation: {label} '{raw_path}' resolves to non-Markdown or "
+                f"protected path '{resolved_rel.as_posix()}'."
+            ),
+        )
+    return True, resolved_target, resolved_rel.as_posix(), "ok"
+
+
+def sync_runtime_docs(
+    repo_root: Path,
+    *,
+    agents_file: str = "AGENTS.md",
+    design_file: str = "",
+    check_only: bool = False,
+) -> dict[str, Any]:
+    """Synchronize (or drift-check) marker-delimited runtime capability maps in Markdown docs."""
+    targets: list[tuple[Path, str]] = []
+    ag_ok, ag_path, ag_rel, ag_err = _validate_markdown_doc_path(
+        repo_root,
+        agents_file,
+        label="agents_file",
+    )
+    if not ag_ok:
+        return {"ok": False, "error": ag_err}
+    targets.append((ag_path, ag_rel))
+
+    if design_file.strip():
+        ds_ok, ds_path, ds_rel, ds_err = _validate_markdown_doc_path(
+            repo_root,
+            design_file,
+            label="design_file",
+        )
+        if not ds_ok:
+            return {"ok": False, "error": ds_err}
+        if ds_path != ag_path:
+            targets.append((ds_path, ds_rel))
+
+    block, snapshot = render_runtime_map_markdown(repo_root)
+    updated_files: list[str] = []
+    unchanged_files: list[str] = []
+    drifted_files: list[str] = []
+
+    for path_obj, rel_posix in targets:
+        existing = path_obj.read_text(encoding="utf-8") if path_obj.is_file() else ""
+        rendered = _apply_runtime_map_block(existing, block)
+        if existing == rendered and path_obj.is_file():
+            unchanged_files.append(rel_posix)
+        elif check_only:
+            drifted_files.append(rel_posix)
+        else:
+            path_obj.parent.mkdir(parents=True, exist_ok=True)
+            path_obj.write_text(rendered, encoding="utf-8")
+            updated_files.append(rel_posix)
+
+    drifted = len(drifted_files) > 0
+    return {
+        "ok": not drifted,
+        "check_only": check_only,
+        "drifted": drifted,
+        "updated_files": updated_files,
+        "unchanged_files": unchanged_files,
+        "drifted_files": drifted_files,
+        "runtime": snapshot,
+    }
+
+
 def list_tool_definitions(*, enable_cutover: bool = False) -> list[dict[str, Any]]:
     """Return advertised MCP tool definitions (`shac_binary_cutover` is opt-in)."""
     if enable_cutover:
@@ -1008,6 +1383,31 @@ def dispatch_tool_call(
         )
         return not bool(res["ok"]), res
 
+    if name == "shac_test":
+        only_ok, only_list, only_err = _extract_str_list_arg(arguments, "only")
+        if not only_ok:
+            return True, {"ok": False, "error": only_err}
+        skip_ok, skip_list, skip_err = _extract_str_list_arg(arguments, "skip")
+        if not skip_ok:
+            return True, {"ok": False, "error": skip_err}
+        paths_ok, paths_list, paths_err = _extract_str_list_arg(arguments, "paths")
+        if not paths_ok:
+            return True, {"ok": False, "error": paths_err}
+        vars_ok, vars_map, vars_err = _extract_str_dict_arg(arguments, "vars")
+        if not vars_ok:
+            return True, {"ok": False, "error": vars_err}
+        res = run_shac_test(
+            repo_root,
+            runner,
+            only=only_list,
+            skip=skip_list,
+            paths=paths_list,
+            vars=vars_map,
+            quiet=bool(arguments.get("quiet", False)),
+            shac_bin=shac_bin,
+        )
+        return not bool(res["ok"]), res
+
     if name == "shac_fix":
         common_ok, common_opts, common_err = _parse_common_cli_args(arguments)
         if not common_ok:
@@ -1046,6 +1446,21 @@ def dispatch_tool_call(
             test_file=str(arguments.get("test_file") or "checks/policy_test.star"),
             shac_bin=shac_bin,
             allow_exec_rules=allow_exec_rules,
+        )
+        return not bool(res["ok"]), res
+
+    if name == "shac_sync_docs":
+        ag_ok, raw_agents, ag_err = _extract_str_arg(arguments, "agents_file")
+        if not ag_ok:
+            return True, {"ok": False, "error": ag_err}
+        ds_ok, raw_design, ds_err = _extract_str_arg(arguments, "design_file")
+        if not ds_ok:
+            return True, {"ok": False, "error": ds_err}
+        res = sync_runtime_docs(
+            repo_root,
+            agents_file=raw_agents or "AGENTS.md",
+            design_file=raw_design,
+            check_only=bool(arguments.get("check_only", False)),
         )
         return not bool(res["ok"]), res
 

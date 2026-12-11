@@ -73,3 +73,43 @@ When bumping a version, update **all three** files in the same PR:
    git push origin vX.Y.Z
    ```
 3. `.github/workflows/release.yml` verifies `vX.Y.Z` matches `pyproject.toml`, builds the wheel hermetically via Nix (`nix build .#shac-mcp.dist`), signs it with keyless Sigstore OIDC (`.sigstore.json`) and SLSA provenance (`.intoto.jsonl`), and publishes the GitHub Release.
+
+<!-- BEGIN SHAC_RUNTIME_MAP -->
+
+## Runtime Capability Map
+
+- **Minimum `shac` version (`shac.textproto`):** `0.1.67` (`allow_network: false`)
+- **Declared runtime `vars`:** `automated_pr`
+- **Passthrough environment:** `NIX_STORE`
+- **Registered Starlark checks:** 26 total (22 unit-tested in `checks/*_test.star`)
+
+| Check | Source | Tested | Summary |
+| --- | --- | --- | --- |
+| `no_unpinned_github_actions` | `checks/policy.star` | yes | Every `uses:` in `.github/workflows/*.yml` must pin a 40-char commit SHA. |
+| `no_unittest_mock_in_tests` | `checks/policy.star` | yes | Tests must use deterministic fakes/dependency injection, never `unittest.mock`. |
+| `no_unexplained_pragma_or_disable` | `checks/policy.star` | yes | Coverage/linter/type exclusions must include a `- <reason>` explanation on the same line. |
+| `no_shell_true` | `checks/policy.star` | yes | Forbid `shell=True` in subprocess execution under `src/`. |
+| `spdx_license_headers` | `checks/policy.star` | yes | Every Python file in `src/` and `tests/` must carry an Apache-2.0 SPDX header. |
+| `no_hermes_md` | `checks/policy.star` | yes | Forbid `HERMES.md` / `.hermes.md` so `AGENTS.md` remains the single agent guide. |
+| `semver_version_sync` | `checks/policy.star` | yes | Enforce valid SemVer 2.0.0 and exact parity across pyproject.toml, \_\_init\_\_.py, and nix/shac-mcp.nix. |
+| `automated_pr_blast_radius` | `checks/policy.star` | yes | Block edits to workflows, governance, or Starlark policy files when `automated_pr=true`. |
+| `gate_integrity_invariants` | `checks/policy.star` | yes | Block weakening of 100% coverage, strict typing, Trivy hard-fail, or shac network isolation. |
+| `no_secrets_or_env_files` | `checks/policy.star` | yes | Ensure no live secrets, private keys, or .env files are tracked in git. |
+| `no_tracked_beads` | `checks/policy.star` | yes | Local beads issue databases (.beads/) must never be committed. |
+| `no_heap_limit_bandaids` | `checks/policy.star` | yes | Forbid `--max-old-space-size` memory-leak workarounds in code or configs. |
+| `no_secrets_in_workflow_if_conditionals` | `checks/policy.star` | yes | Forbid `secrets.*` inside GitHub Actions `if:` expressions (rejected at workflow parse time). |
+| `_rel` | `checks/tools.star` | no | Path relative to the repo root (tools sometimes print absolute paths). |
+| `_format` | `checks/tools.star` | yes | Runs `cmd` on each affected file via stdin in parallel; a different stdout is a fix. |
+| `prettier` | `checks/tools.star` | yes | JavaScript and CSS formatting (prettier), e.g. the docs site config. |
+| `ruff_format` | `checks/tools.star` | no | Python formatting (ruff format). |
+| `shfmt` | `checks/tools.star` | no | Shell formatting (shfmt). |
+| `nixfmt` | `checks/tools.star` | no | Nix formatting (nixfmt). |
+| `ruff_check` | `checks/tools.star` | yes | Python lint (ruff check, rules from pyproject.toml). |
+| `mypy` | `checks/tools.star` | yes | Python types (mypy, strict per pyproject.toml). |
+| `shellcheck` | `checks/tools.star` | yes | Shell lint (shellcheck; every level is an error). |
+| `statix` | `checks/tools.star` | yes | Nix anti-patterns (statix), in parallel per affected file. |
+| `deadnix` | `checks/tools.star` | yes | Unused Nix code (deadnix). |
+| `yamllint` | `checks/tools.star` | yes | YAML lint (yamllint --strict, config in .yamllint.yaml). |
+| `markdownlint` | `checks/tools.star` | yes | Markdown lint (markdownlint-cli2, config in .markdownlint-cli2.yaml). |
+
+<!-- END SHAC_RUNTIME_MAP -->

@@ -80,7 +80,7 @@
         pkgs:
         pkgs.stdenv.mkDerivation {
           pname = "shac-mcp-docs";
-          version = "0.3.0";
+          version = "0.4.0";
           src = lib.fileset.toSource {
             root = ./.;
             fileset = ./docs;
@@ -185,6 +185,7 @@
               shac test
               shac check --all
               PYTHONPATH=src python3 tests/e2e_starter.py
+              PYTHONPATH=src python3 -c 'from pathlib import Path; from shac_mcp.server import sync_runtime_docs; r = sync_runtime_docs(Path("."), design_file="docs/ARCHITECTURE.md", check_only=True); assert r["ok"], r'
               touch $out
             '';
       });

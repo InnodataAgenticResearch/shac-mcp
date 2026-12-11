@@ -10,6 +10,7 @@ check:
     python3 -m pytest
     python3 -m pytest
     PYTHONPATH=src python3 tests/e2e_starter.py
+    PYTHONPATH=src python3 -c 'from pathlib import Path; from shac_mcp.server import sync_runtime_docs; r = sync_runtime_docs(Path("."), design_file="docs/ARCHITECTURE.md", check_only=True); assert r["ok"], r'
     nix build .#docs --no-link
 
 # Docs: build the Docusaurus site hermetically with Nix and serve on 127.0.0.1:3000. Ctrl-C stops.

@@ -47,8 +47,10 @@ def no_debug_breakpoints(ctx):
 | --- | --- |
 | `shac_list_rules` | Lists every check in `shac.star` and `checks/*.star` with docstrings and unit-test coverage. |
 | `shac_check` | Runs `shac check` (supports `all_files`, `no_untracked`, `diff_base`, `fail_level`, `only`/`skip` `*` globs, `vars`, and file/directory `paths`) and optionally `shac test` via `--json-output`, returning structured SARIF/JSON findings and test diagnostics. |
+| `shac_test` | Runs `shac test` directly via `--json-output` (supports `only`/`skip` `*` globs, `vars`, `quiet`, and scoped `checks/*_test.star` `paths`) for fast Starlark check-authoring TDD loops. |
 | `shac_fix` | Runs converged `shac fix` (formatters first, then auto-fixes; supports `all_files`, `no_untracked`, `diff_base`, `fail_level`, `fix_level`, `exit_zero`, `only`/`skip`, `vars`, and `paths`), returning structured SARIF remaining findings and `git diff --stat`. |
 | `shac_author_rule` | Adds a new Starlark check + unit test behind the add-only rule lock, dry-run proof, and auto-undo repo gate. |
+| `shac_sync_docs` | Synchronizes (or drift-checks via `check_only: true`) marker-delimited runtime capability maps in `AGENTS.md` and architecture/design docs against live `shac.textproto` and `checks/*.star`. |
 
 ---
 
@@ -187,10 +189,10 @@ Every `vX.Y.Z` tag builds a reproducible Python wheel via Nix and publishes a Gi
 
 ```bash
 cosign verify-blob \
-  --bundle shac_mcp-0.3.0-py3-none-any.whl.sigstore.json \
+  --bundle shac_mcp-0.4.0-py3-none-any.whl.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github\.com/InnodataAgenticResearch/shac-mcp/\.github/workflows/release\.yml@refs/tags/v' \
-  shac_mcp-0.3.0-py3-none-any.whl
+  shac_mcp-0.4.0-py3-none-any.whl
 ```
 
 ---

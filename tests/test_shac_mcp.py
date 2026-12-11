@@ -660,12 +660,12 @@ def test_mcp_server_dispatch_and_stdio_protocol(tmp_path: Path) -> None:
     assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
     list_resp = handle_mcp_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, fake_runner)
-    assert list_resp is not None and len(list_resp["result"]["tools"]) == 4
+    assert list_resp is not None and len(list_resp["result"]["tools"]) == 6
 
     list_resp_cutover = handle_mcp_message(
         {"jsonrpc": "2.0", "id": 31, "method": "tools/list"}, fake_runner, enable_cutover=True
     )
-    assert list_resp_cutover is not None and len(list_resp_cutover["result"]["tools"]) == 5
+    assert list_resp_cutover is not None and len(list_resp_cutover["result"]["tools"]) == 7
 
     unknown_method = handle_mcp_message({"jsonrpc": "2.0", "id": 4, "method": "nope"}, fake_runner)
     assert unknown_method is not None and unknown_method["error"]["code"] == -32601
@@ -1322,9 +1322,9 @@ def test_author_rejects_removed_new_lines_api_and_version_sync(tmp_path: Path) -
     assert not ok and "affected_lines" in msg
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert __version__ == "0.3.0"
-    assert 'version = "0.3.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.3.0";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
+    assert __version__ == "0.4.0"
+    assert 'version = "0.4.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.4.0";' in (repo_root / "nix" / "shac-mcp.nix").read_text(encoding="utf-8")
 
 
 def test_shac_check_and_fix_vars_override_and_validation(tmp_path: Path) -> None:
@@ -1993,3 +1993,228 @@ def test_shac_0_1_67_sarif_test_json_diff_base_and_fix_statuses(tmp_path: Path) 
             shac_bin="shac",
         )
         assert is_err and err_payload["ok"] is False and "diff_base" in err_payload["error"]
+
+
+def test_shac_test_tool_filtering_json_output_and_validation(tmp_path: Path) -> None:
+    from shac_mcp.server import run_shac_test
+
+    _seed_sample_repo(tmp_path)
+    recorded: list[list[str]] = []
+
+    def json_test_runner(cmd: list[str], cwd: Path) -> CommandResult:
+        assert cwd == tmp_path
+        recorded.append(cmd)
+        json_flags = [arg for arg in cmd if arg.startswith("--json-output=")]
+        out_path = Path(json_flags[0].split("=", 1)[1])
+        out_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "test_pass",
+                        "file": "checks/policy_test.star",
+                        "duration_nanos": 900_000,
+                        "status": "PASS",
+                    },
+                    {
+                        "name": "test_fail",
+                        "file": "checks/policy_test.star",
+                        "duration_nanos": 1_500_000,
+                        "status": "FAIL",
+                        "error": "assertion failed",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        return CommandResult(1, "", "shac: 1 test failed\n")
+
+    is_err, payload = dispatch_tool_call(
+        "shac_test",
+        {
+            "repo_dir": str(tmp_path),
+            "only": ["test_*"],
+            "skip": ["test_slow*"],
+            "paths": ["checks/policy_test.star"],
+            "vars": {"automated_pr": "false"},
+            "quiet": True,
+        },
+        json_test_runner,
+        shac_bin="shac",
+    )
+    assert is_err is True
+    assert payload["ok"] is False
+    assert payload["test_count"] == 2
+    assert payload["failed_count"] == 1
+    assert payload["stderr"] == "shac: 1 test failed"
+    assert recorded[0][2].startswith("--json-output=")
+    assert [recorded[0][0], recorded[0][1], *recorded[0][3:]] == [
+        "shac",
+        "test",
+        "--quiet",
+        "--only=test_*",
+        "--skip=test_slow*",
+        "--var=automated_pr=false",
+        "--",
+        "checks/policy_test.star",
+    ]
+
+    # Text fallback when fake runner does not create --json-output
+    fallback_res = run_shac_test(
+        tmp_path,
+        lambda cmd, cwd: CommandResult(
+            0, "- checks/policy_test.star:test_ok (passed in 2ms)\n", ""
+        ),
+        shac_bin="shac",
+    )
+    assert fallback_res["ok"] is True
+    assert fallback_res["test_count"] == 1
+    assert fallback_res["failed_count"] == 0
+
+    def fail_if_called(cmd: list[str], cwd: Path) -> CommandResult:
+        raise AssertionError(f"Subprocess should not run on invalid shac_test args: {cmd}")
+
+    for bad_args in (
+        {"only": "not-a-list"},
+        {"only": ["-bad"]},
+        {"skip": "not-a-list"},
+        {"skip": ["-skip"]},
+        {"paths": "not-a-list"},
+        {"paths": ["../escape"]},
+        {"vars": "not-a-dict"},
+        {"vars": {"-bad": "1"}},
+    ):
+        err_flag, err_data = dispatch_tool_call(
+            "shac_test",
+            {"repo_dir": str(tmp_path), **bad_args},
+            fail_if_called,
+            shac_bin="shac",
+        )
+        assert err_flag and err_data["ok"] is False and "error" in err_data
+
+
+def test_shac_sync_docs_runtime_map_idempotency_drift_and_confinement(tmp_path: Path) -> None:
+    from shac_mcp.server import parse_shac_textproto, sync_runtime_docs
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_sample_repo(repo)
+    (repo / "shac.textproto").write_text(
+        'min_shac_version: "0.1.67"\n'
+        "allow_network: false\n"
+        'vars: [\n  {\n    name: "automated_pr"\n  }\n]\n'
+        'passthrough_env: [\n  {\n    name: "NIX_STORE"\n  }\n]\n',
+        encoding="utf-8",
+    )
+    # Include pipe and backslash escape in docstring to test table + regex-replacement safety
+    (repo / "checks" / "extra.star").write_text(
+        "def check_regex_pipe(ctx):\n"
+        '    """Forbid a|b or \\\\s+ patterns."""\n'
+        '    ctx.emit.finding(level = "error", message = "x")\n',
+        encoding="utf-8",
+    )
+    (repo / "AGENTS.md").write_text("# Guide\n\nKeep custom instructions.\n", encoding="utf-8")
+
+    # 1. Drift check before first sync detects drift without writing
+    err_drift, drift_res = dispatch_tool_call(
+        "shac_sync_docs",
+        {
+            "repo_dir": str(repo),
+            "agents_file": "AGENTS.md",
+            "design_file": "docs/design.md",
+            "check_only": True,
+        },
+        lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+    assert err_drift is True
+    assert drift_res["drifted"] is True
+    assert drift_res["drifted_files"] == ["AGENTS.md", "docs/design.md"]
+    assert not (repo / "docs" / "design.md").exists()
+
+    # 2. Live sync updates AGENTS.md (preserving custom prose) and creates docs/design.md
+    err_sync, sync_res = dispatch_tool_call(
+        "shac_sync_docs",
+        {
+            "repo_dir": str(repo),
+            "design_file": "docs/design.md",
+        },
+        lambda cmd, cwd: CommandResult(0, "", ""),
+    )
+    assert err_sync is False
+    assert sync_res["ok"] is True
+    assert sync_res["updated_files"] == ["AGENTS.md", "docs/design.md"]
+    agents_txt = (repo / "AGENTS.md").read_text(encoding="utf-8")
+    assert "Keep custom instructions." in agents_txt
+    assert "a\\|b or \\\\s+ patterns." in agents_txt
+    assert "`automated_pr`" in agents_txt
+    assert "`NIX_STORE`" in agents_txt
+
+    # 3. Second sync and check_only=True are idempotent; duplicate target paths deduplicate
+    repeat_res = sync_runtime_docs(repo, agents_file="AGENTS.md", design_file="AGENTS.md")
+    assert repeat_res["ok"] is True
+    assert repeat_res["updated_files"] == []
+    assert repeat_res["unchanged_files"] == ["AGENTS.md"]
+
+    clean_chk = sync_runtime_docs(repo, design_file="docs/design.md", check_only=True)
+    assert clean_chk["ok"] is True and clean_chk["drifted"] is False
+
+    # Re-sync after adding another rule replaces existing marker block in-place
+    (repo / "checks" / "extra2.star").write_text(
+        "def second_rule(ctx):\n"
+        '    """Second rule."""\n'
+        '    ctx.emit.finding(level="error", message="y")\n',
+        encoding="utf-8",
+    )
+    resync = sync_runtime_docs(repo)
+    assert resync["updated_files"] == ["AGENTS.md"]
+    updated_agents = (repo / "AGENTS.md").read_text(encoding="utf-8")
+    assert updated_agents.count("<!-- BEGIN SHAC_RUNTIME_MAP -->") == 1
+    assert "`second_rule`" in updated_agents
+
+    # 4. Empty repo without shac.textproto or checks
+    empty_repo = tmp_path / "empty"
+    empty_repo.mkdir()
+    assert parse_shac_textproto(empty_repo)["present"] is False
+    empty_sync = sync_runtime_docs(empty_repo)
+    assert empty_sync["ok"] is True
+    assert "_No Starlark checks registered._" in (empty_repo / "AGENTS.md").read_text("utf-8")
+
+    # 5. Path validation & symlink confinement rejections
+    outside = tmp_path / "outside_docs"
+    outside.mkdir()
+    (outside / "leak.md").write_text("secret", encoding="utf-8")
+    (repo / "escape_link.md").symlink_to(outside / "leak.md")
+    (repo / "policy_link.md").symlink_to(repo / "shac.textproto")
+    (repo / ".github").mkdir()
+    (repo / ".github" / "wf.md").write_text("wf", encoding="utf-8")
+    (repo / "gh_link.md").symlink_to(repo / ".github" / "wf.md")
+
+    for bad_doc_args in (
+        {"agents_file": 123},
+        {"design_file": 123},
+        {"agents_file": "-flag.md"},
+        {"agents_file": "/etc/passwd.md"},
+        {"agents_file": "../outside.md"},
+        {"agents_file": "checks/policy.star"},
+        {"agents_file": ".github/wf.md"},
+        {"agents_file": "bad\x00.md"},
+        {"agents_file": "escape_link.md"},
+        {"agents_file": "policy_link.md"},
+        {"agents_file": "gh_link.md"},
+        {"design_file": "checks/policy.star"},
+    ):
+        is_err, bad_res = dispatch_tool_call(
+            "shac_sync_docs",
+            {"repo_dir": str(repo), **bad_doc_args},
+            lambda cmd, cwd: CommandResult(0, "", ""),
+        )
+        assert is_err and bad_res["ok"] is False and "error" in bad_res
+
+    # 6. Self-dogfooding: shac-mcp's own AGENTS.md and docs/ARCHITECTURE.md must stay synced
+    live_root = Path(__file__).resolve().parents[1]
+    live_check = sync_runtime_docs(
+        live_root,
+        agents_file="AGENTS.md",
+        design_file="docs/ARCHITECTURE.md",
+        check_only=True,
+    )
+    assert live_check["ok"] is True, live_check
