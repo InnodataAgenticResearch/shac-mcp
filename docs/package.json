@@ -23,11 +23,11 @@
     "node": ">=20"
   },
   "overrides": {
-    "body-parser": "^1.20.9",
-    "cross-spawn": "^7.1.0",
+    "body-parser": "^2.0.0",
+    "cross-spawn": "^8.0.0",
     "follow-redirects": "^1.16.2",
     "http-proxy-middleware@^2": "^2.0.12",
-    "joi": "^17.13.9",
+    "joi": "^18.0.0",
     "serialize-javascript": "^7.0.3",
     "tinypool": "^2.1.2",
     "websocket-driver": "^0.8.3",
