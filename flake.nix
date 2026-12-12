@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     shac-src = {
-      url = "github:shac-project/shac/af4363d72836caa218a5f9d1412bf8eb8d253877";
+      url = "github:shac-project/shac/264e52d393bf477dc1fba200a532efc34887e20f";
       flake = false;
     };
   };
@@ -88,7 +88,7 @@
           npmRoot = "docs";
           npmDeps = pkgs.fetchNpmDeps {
             src = ./docs;
-            hash = "sha256-XVoIv748FVYoJkT6QlSfeiwIvv3vr/IL1Q7cTdlq7cE=";
+            hash = "sha256-8ijEIV6OrJVddYbU1043QxiPPK/0sXuEH320UyjP1Hw=";
           };
           nativeBuildInputs = [
             pkgs.nodejs_22
