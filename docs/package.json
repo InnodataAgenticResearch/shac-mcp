@@ -35,8 +35,8 @@
     "ws@^8": "^8.23.0"
   },
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
-    "eslint": "^10.16.0",
-    "globals": "^17.13.0"
+    "@eslint/js": "10.0.1",
+    "eslint": "10.16.0",
+    "globals": "17.13.0"
   }
 }
