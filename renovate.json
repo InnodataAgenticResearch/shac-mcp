@@ -7,18 +7,30 @@
   "branchPrefix": "renovate/",
   "timezone": "UTC",
   "schedule": [
-    "before 4am"
+    "at any time"
   ],
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 0,
   "nix": {
     "enabled": true
   },
+  "groupName": "lockstep-toolchain-and-deps",
+  "groupSlug": "lockstep-toolchain-and-deps",
+  "separateMinorPatch": false,
   "lockFileMaintenance": {
     "enabled": true,
-    "automerge": true
+    "automerge": true,
+    "schedule": [
+      "before 5am on monday"
+    ],
+    "groupName": "lockstep-toolchain-and-deps",
+    "groupSlug": "lockstep-toolchain-and-deps"
   },
   "platformAutomerge": true,
   "automerge": true,
   "automergeType": "pr",
+  "automergeStrategy": "squash",
+  "rebaseWhen": "behind-base-branch",
   "customManagers": [
     {
       "customType": "regex",
@@ -38,16 +50,27 @@
   ],
   "packageRules": [
     {
-      "description": "Group lockstep Nix, upstream shac, Docs npm, and Python updates into one atomic PR",
-      "matchManagers": [
-        "nix",
-        "npm",
-        "pep621",
-        "pip_requirements",
-        "custom.regex"
+      "description": "Group all non-major Nix, upstream shac, Docs npm, and Python updates into one atomic PR",
+      "matchPackageNames": [
+        "*"
       ],
       "groupName": "lockstep-toolchain-and-deps",
+      "groupSlug": "lockstep-toolchain-and-deps",
       "automerge": true
+    },
+    {
+      "description": "Skip Renovate built-in hashin artifact pass on requirements-ci.txt; postUpgradeTasks regenerates hashes via uv pip compile",
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "skipArtifactsUpdate": true
+    },
+    {
+      "description": "Preserve Python SDK requires-python floor instead of bumping minimum supported Python",
+      "matchDepTypes": [
+        "requires-python"
+      ],
+      "enabled": false
     },
     {
       "description": "Disable automated GitHub Actions workflow edits (protected by automated_pr_blast_radius)",

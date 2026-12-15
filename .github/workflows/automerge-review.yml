@@ -1,6 +1,8 @@
 name: Automated PR Shac Policy Review & Auto-Merge
 
 on:
+  push:
+    branches: [main]
   workflow_run:
     workflows: ["CI"]
     types: [completed]
@@ -135,17 +137,25 @@ jobs:
           BOT_TOK: ${{ secrets.REVIEWER_BOT_TOKEN }}
           ACTIONS_TOK: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ needs.policy-and-cutover-verify.outputs.pr_number }}
         run: |
           set -euo pipefail
           RECEIPT="Verified deterministically by \`shac-mcp\` (\`automated_pr=true\`, \`shac test\`, and shadow binary contract probe) with all CI checks green."
+          PR_META="$(GH_TOKEN="${ACTIONS_TOK}" gh pr view "${PR_NUMBER}" --json author,headRefName,body)"
+          PR_HEAD="$(printf '%s' "${PR_META}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["headRefName"])')"
+          AUTOMERGE_DISABLED="$(printf '%s' "${PR_META}" | python3 -c 'import json,sys; d=json.load(sys.stdin); b=d.get("body") or ""; h=d.get("headRefName") or ""; print("true" if ("**Automerge**: Disabled by config" in b or h.startswith("renovate/major-")) else "false")')"
+          if [[ "${EVENT_NAME}" != "workflow_dispatch" && "${AUTOMERGE_DISABLED}" == "true" ]]; then
+            GH_TOKEN="${ACTIONS_TOK}" gh pr comment "${PR_NUMBER}" --body "${RECEIPT} Automerge is disabled by Renovate config for \`${PR_HEAD}\`; awaiting human review."
+            exit 0
+          fi
           REVIEWER_TOK="${APP_TOK:-${BOT_TOK:-}}"
           if [[ -n "${REVIEWER_TOK}" ]]; then
             export GH_TOKEN="${REVIEWER_TOK}"
             gh pr review "${PR_NUMBER}" --approve --body "${RECEIPT}"
           else
             export GH_TOKEN="${ACTIONS_TOK}"
-            PR_AUTHOR="$(gh pr view "${PR_NUMBER}" --json author --jq .author.login)"
+            PR_AUTHOR="$(printf '%s' "${PR_META}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["author"]["login"])')"
             if [[ "${PR_AUTHOR}" == "app/github-actions" || "${PR_AUTHOR}" == "github-actions[bot]" ]]; then
               echo "::error::PR #${PR_NUMBER} was authored by github-actions[bot]; configure vars.REVIEWER_APP_ID + secrets.REVIEWER_APP_PRIVATE_KEY (or secrets.REVIEWER_BOT_TOKEN) to preserve two-identity separation." >&2
               exit 1
@@ -180,3 +190,68 @@ jobs:
         run: |
           set -euo pipefail
           gh pr comment "${PR_NUMBER}" --body "Automated PR blocked from auto-merge (\`ci=${CI_CONCLUSION}\`, \`shac_mcp_policy_ok=${POLICY_OK:-false}\`). Run \`shac-mcp\` (\`shac_check\` with \`vars={\"automated_pr\": \"true\"}\`) to remediate within allowed blast radius or escalate to @dannyzen-innodata."
+
+  advance-automerge-queue:
+    name: Rebase next behind auto-merge PR onto main
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: advance-automerge-queue-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Mint Updater GitHub App token (when UPDATER_APP_ID is configured)
+        id: updater_app
+        if: vars.UPDATER_APP_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.UPDATER_APP_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+
+      - name: Update oldest behind auto-merge PR branch to re-trigger pull_request CI
+        env:
+          APP_TOK: ${{ steps.updater_app.outputs.token }}
+          PAT_TOK: ${{ secrets.RENOVATE_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          UPDATER_TOK="${APP_TOK:-${PAT_TOK:-}}"
+          if [[ -z "${UPDATER_TOK}" ]]; then
+            echo "::warning::Skipping branch auto-update: configure vars.UPDATER_APP_ID + secrets.UPDATER_APP_PRIVATE_KEY or secrets.RENOVATE_TOKEN so branch updates trigger pull_request CI."
+            exit 0
+          fi
+          export GH_TOKEN="${UPDATER_TOK}"
+          PRS_JSON="[]"
+          for attempt in 1 2 3 4 5; do
+            PRS_JSON="$(gh pr list --base main --state open --json number,headRefName,isDraft,mergeable,mergeStateStatus,autoMergeRequest)"
+            HAS_UNKNOWN="$(printf '%s' "${PRS_JSON}" | python3 -c 'import json,sys; prs=json.load(sys.stdin); print("true" if any((not p.get("isDraft")) and p.get("autoMergeRequest") and p.get("mergeable") == "UNKNOWN" for p in prs) else "false")')"
+            if [[ "${HAS_UNKNOWN}" != "true" ]]; then
+              break
+            fi
+            sleep 2
+          done
+          NEXT_PR="$(printf '%s' "${PRS_JSON}" | python3 -c '
+          import json, sys
+          prs = [
+              p for p in json.load(sys.stdin)
+              if not p.get("isDraft") and p.get("autoMergeRequest") is not None
+          ]
+          if any(p.get("mergeStateStatus") in ("CLEAN", "HAS_HOOKS") for p in prs):
+              print("")
+              sys.exit(0)
+          behind = sorted(
+              (p for p in prs if p.get("mergeStateStatus") == "BEHIND" and p.get("mergeable") == "MERGEABLE"),
+              key=lambda p: p["number"],
+          )
+          print(behind[0]["number"] if behind else "")
+          ')"
+          if [[ -z "${NEXT_PR}" ]]; then
+            echo "No behind auto-merge PR requires rebasing right now."
+            exit 0
+          fi
+          echo "Advancing behind auto-merge PR #${NEXT_PR} onto main..."
+          if ! gh pr update-branch "${NEXT_PR}" --rebase; then
+            gh pr update-branch "${NEXT_PR}"
+          fi
