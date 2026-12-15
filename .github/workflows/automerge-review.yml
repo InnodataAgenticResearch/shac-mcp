@@ -225,7 +225,7 @@ jobs:
           export GH_TOKEN="${UPDATER_TOK}"
           PRS_JSON="[]"
           for attempt in 1 2 3 4 5; do
-            PRS_JSON="$(gh pr list --base main --state open --json number,headRefName,isDraft,mergeable,mergeStateStatus,autoMergeRequest)"
+            PRS_JSON="$(gh pr list --base main --state open --json number,headRefName,isDraft,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup)"
             HAS_UNKNOWN="$(printf '%s' "${PRS_JSON}" | python3 -c 'import json,sys; prs=json.load(sys.stdin); print("true" if any((not p.get("isDraft")) and p.get("autoMergeRequest") and p.get("mergeable") == "UNKNOWN" for p in prs) else "false")')"
             if [[ "${HAS_UNKNOWN}" != "true" ]]; then
               break
@@ -234,6 +234,12 @@ jobs:
           done
           NEXT_PR="$(printf '%s' "${PRS_JSON}" | python3 -c '
           import json, sys
+          def checks_healthy(p):
+              for c in p.get("statusCheckRollup") or []:
+                  concl = (c.get("conclusion") or c.get("state") or "").upper()
+                  if concl in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "ERROR"):
+                      return False
+              return True
           prs = [
               p for p in json.load(sys.stdin)
               if not p.get("isDraft") and p.get("autoMergeRequest") is not None
@@ -242,7 +248,7 @@ jobs:
               print("")
               sys.exit(0)
           behind = sorted(
-              (p for p in prs if p.get("mergeStateStatus") == "BEHIND" and p.get("mergeable") == "MERGEABLE"),
+              (p for p in prs if p.get("mergeStateStatus") == "BEHIND" and p.get("mergeable") == "MERGEABLE" and checks_healthy(p)),
               key=lambda p: p["number"],
           )
           print(behind[0]["number"] if behind else "")

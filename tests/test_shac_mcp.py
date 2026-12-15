@@ -2227,7 +2227,8 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     script_text = script_path.read_text(encoding="utf-8")
     assert "--commit-lock-file=false" not in script_text
     assert "experimental-features = nix-command flakes" in script_text
-    assert "uv pip compile --universal --generate-hashes" in script_text
+    assert "pip compile --universal --generate-hashes" in script_text
+    assert "&& command -v uv" not in script_text
     assert '"shac.textproto"' not in script_text
     syntax_check = default_command_runner(["bash", "-n", str(script_path)], live_root)
     assert syntax_check.returncode == 0, syntax_check.stderr
@@ -2266,6 +2267,7 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
         encoding="utf-8",
     )
     assert "renovatebot/github-action" not in renovate_wf
+    assert "nixpkgs#uv" in renovate_wf
     assert "RENOVATE_ALLOWED_COMMANDS" in renovate_wf
     assert "renovate_post_upgrade" in renovate_wf
 
