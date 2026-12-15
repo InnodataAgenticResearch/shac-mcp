@@ -2268,6 +2268,9 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     assert "nixpkgs#uv" in renovate_wf
     assert "RENOVATE_ALLOWED_COMMANDS" in renovate_wf
     assert "renovate_post_upgrade" in renovate_wf
+    assert "-o .github/requirements-ci.txt" not in script_text
+    assert '-o "${REQ_OUT}"' in script_text
+    assert 'mv "${REQ_OUT}" .github/requirements-ci.txt' in script_text
 
     dependabot_yml = (live_root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     assert dependabot_yml.count("open-pull-requests-limit: 0") >= 2
