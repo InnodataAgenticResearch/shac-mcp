@@ -20,12 +20,14 @@
   "lockFileMaintenance": {
     "enabled": true,
     "automerge": true,
+    "skipArtifactsUpdate": false,
     "schedule": [
       "before 5am on monday"
     ],
     "groupName": "lockstep-toolchain-and-deps",
     "groupSlug": "lockstep-toolchain-and-deps"
   },
+  "skipArtifactsUpdate": true,
   "platformAutomerge": true,
   "automerge": true,
   "automergeType": "pr",
@@ -57,13 +59,6 @@
       "groupName": "lockstep-toolchain-and-deps",
       "groupSlug": "lockstep-toolchain-and-deps",
       "automerge": true
-    },
-    {
-      "description": "Skip Renovate built-in hashin artifact pass on requirements-ci.txt; postUpgradeTasks regenerates hashes via uv pip compile",
-      "matchManagers": [
-        "pip_requirements"
-      ],
-      "skipArtifactsUpdate": true
     },
     {
       "description": "Preserve Python SDK requires-python floor instead of bumping minimum supported Python",
