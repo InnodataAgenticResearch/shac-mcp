@@ -2252,10 +2252,8 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     lockstep_rules = [r for r in pkg_rules if r.get("groupName") == "lockstep-toolchain-and-deps"]
     assert len(lockstep_rules) == 1
     assert lockstep_rules[0].get("matchPackageNames") == ["*"]
-    assert any(
-        r.get("matchManagers") == ["pip_requirements"] and r.get("skipArtifactsUpdate") is True
-        for r in pkg_rules
-    )
+    assert renovate_cfg.get("skipArtifactsUpdate") is True
+    assert renovate_cfg["lockFileMaintenance"].get("skipArtifactsUpdate") is False
     gha_disabled = [
         r
         for r in pkg_rules
