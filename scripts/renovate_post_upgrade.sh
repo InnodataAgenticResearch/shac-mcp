@@ -20,8 +20,9 @@ fi
 
 ERR_LOG="$(mktemp)"
 REQ_SPEC="$(mktemp)"
+REQ_OUT="${REQ_SPEC}.out"
 cleanup() {
-	rm -f "${ERR_LOG}" "${REQ_SPEC}"
+	rm -f "${ERR_LOG}" "${REQ_SPEC}" "${REQ_OUT}"
 }
 trap cleanup EXIT
 
@@ -121,7 +122,9 @@ for line in pathlib.Path(".github/requirements-ci.txt").read_text(encoding="utf-
     if s and not s.startswith("#") and not s.startswith("--hash="):
         print(s.rstrip("\\").strip())
 ' >"${REQ_SPEC}"
-	"${UV_CMD[@]}" pip compile --universal --generate-hashes --no-header --no-annotate --python-version 3.12 --quiet "${REQ_SPEC}" -o .github/requirements-ci.txt
+	rm -f "${REQ_OUT}"
+	"${UV_CMD[@]}" pip compile --universal --generate-hashes --no-header --no-annotate --python-version 3.12 --quiet "${REQ_SPEC}" -o "${REQ_OUT}"
+	mv "${REQ_OUT}" .github/requirements-ci.txt
 fi
 
 # Deterministic policy-as-test & automated-PR blast-radius gate (diff-scoped for automated_pr=true)
