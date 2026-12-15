@@ -2227,11 +2227,15 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     script_text = script_path.read_text(encoding="utf-8")
     assert "--commit-lock-file=false" not in script_text
     assert "experimental-features = nix-command flakes" in script_text
+    assert "uv pip compile --universal --generate-hashes" in script_text
     assert '"shac.textproto"' not in script_text
     syntax_check = default_command_runner(["bash", "-n", str(script_path)], live_root)
     assert syntax_check.returncode == 0, syntax_check.stderr
 
     renovate_cfg = json.loads((live_root / "renovate.json").read_text(encoding="utf-8"))
+    assert renovate_cfg["schedule"] == ["at any time"]
+    assert renovate_cfg["rebaseWhen"] == "behind-base-branch"
+    assert renovate_cfg["automergeStrategy"] == "squash"
     file_filters = set(renovate_cfg["postUpgradeTasks"]["fileFilters"])
     assert {
         "flake.nix",
@@ -2239,13 +2243,18 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
         "nix/shac.nix",
         "docs/package.json",
         "docs/package-lock.json",
+        ".github/requirements-ci.txt",
     }.issubset(file_filters)
     assert "shac.textproto" not in file_filters
 
     pkg_rules = renovate_cfg["packageRules"]
     lockstep_rules = [r for r in pkg_rules if r.get("groupName") == "lockstep-toolchain-and-deps"]
     assert len(lockstep_rules) == 1
-    assert "github-actions" not in lockstep_rules[0]["matchManagers"]
+    assert lockstep_rules[0].get("matchPackageNames") == ["*"]
+    assert any(
+        r.get("matchManagers") == ["pip_requirements"] and r.get("skipArtifactsUpdate") is True
+        for r in pkg_rules
+    )
     gha_disabled = [
         r
         for r in pkg_rules
@@ -2270,6 +2279,8 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     assert (
         'PR_AUTHOR == "app/github-actions"' in automerge_wf or "app/github-actions" in automerge_wf
     )
+    assert "**Automerge**: Disabled by config" in automerge_wf
+    assert "advance-automerge-queue:" in automerge_wf
     assert "--squash --delete-branch" in automerge_wf
 
 
