@@ -102,15 +102,19 @@ if ! git diff --quiet -- flake.nix nix/shac.nix; then
 	nix develop -c nixfmt flake.nix nix/shac.nix
 fi
 
-# Refresh SHA256 wheel/sdist hashes in .github/requirements-ci.txt when version pins change
-if ! git diff --quiet -- .github/requirements-ci.txt && command -v uv >/dev/null 2>&1; then
+# Refresh SHA256 wheel/sdist hashes in .github/requirements-ci.txt when version pins change (fail closed)
+if ! git diff --quiet -- .github/requirements-ci.txt; then
+	UV_CMD=(uv)
+	if ! command -v uv >/dev/null 2>&1; then
+		UV_CMD=(nix shell --inputs-from . nixpkgs#uv -c uv)
+	fi
 	python3 -c '
 import pathlib
 for line in pathlib.Path(".github/requirements-ci.txt").read_text(encoding="utf-8").splitlines():
     s = line.strip()
     if s and not s.startswith("#") and not s.startswith("--hash="):
         print(s.rstrip("\\").strip())
-' | uv pip compile --universal --generate-hashes --no-header --no-annotate --python-version 3.12 --quiet - -o .github/requirements-ci.txt
+' | "${UV_CMD[@]}" pip compile --universal --generate-hashes --no-header --no-annotate --python-version 3.12 --quiet - -o .github/requirements-ci.txt
 fi
 
 # Deterministic policy-as-test & automated-PR blast-radius gate (diff-scoped for automated_pr=true)
