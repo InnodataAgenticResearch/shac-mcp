@@ -31,7 +31,7 @@
     "joi": "^18.0.0",
     "serialize-javascript": "^7.0.3",
     "tinypool": "^2.1.2",
-    "uuid": "^11.1.1",
+    "uuid": "^14.0.0",
     "websocket-driver": "^0.8.3",
     "ws@^7": "^7.5.14",
     "ws@^8": "^8.23.0"
