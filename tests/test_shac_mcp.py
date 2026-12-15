@@ -2275,6 +2275,18 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     dependabot_yml = (live_root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     assert dependabot_yml.count("open-pull-requests-limit: 0") >= 2
 
+    docs_pkg = json.loads((live_root / "docs" / "package.json").read_text(encoding="utf-8"))
+    assert "css-what" in docs_pkg.get("overrides", {})
+    assert "uuid" in docs_pkg.get("overrides", {})
+    docs_lock = json.loads((live_root / "docs" / "package-lock.json").read_text(encoding="utf-8"))
+    for pkg_key, pkg_meta in docs_lock.get("packages", {}).items():
+        if pkg_key.endswith("node_modules/css-what"):
+            ver_tuple = tuple(int(part) for part in pkg_meta["version"].split(".")[:3])
+            assert ver_tuple >= (8, 1, 0), (pkg_key, pkg_meta["version"])
+        elif pkg_key.endswith("node_modules/uuid"):
+            ver_tuple = tuple(int(part) for part in pkg_meta["version"].split(".")[:3])
+            assert ver_tuple >= (11, 1, 1), (pkg_key, pkg_meta["version"])
+
     automerge_wf = (live_root / ".github" / "workflows" / "automerge-review.yml").read_text(
         encoding="utf-8",
     )
