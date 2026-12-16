@@ -1,8 +1,6 @@
-diff --git a/internal/sandbox/sandbox.go b/internal/sandbox/sandbox.go
-index d1e923a..637e18b 100644
 --- a/internal/sandbox/sandbox.go
 +++ b/internal/sandbox/sandbox.go
-@@ -65,7 +65,7 @@ type Sandbox interface {
+@@ -70,7 +70,7 @@
  
  // New constructs a platform-appropriate sandbox.
  func New(tempDir string) (Sandbox, error) {
@@ -11,10 +9,37 @@ index d1e923a..637e18b 100644
  		execsupport.Mu.Lock()
  		defer execsupport.Mu.Unlock()
  		nsjailPath := filepath.Join(tempDir, "nsjail")
-@@ -95,6 +95,16 @@ func New(tempDir string) (Sandbox, error) {
+@@ -93,11 +93,40 @@
+ 			return nil, err
+ 		}
+ 		return nsjailSandbox{nsjailPath: nsjailPath}, nil
+-	} else if runtime.GOOS == "darwin" {
++	} else if runtime.GOOS == "darwin" && canUseMacSandbox() {
+ 		return macSandbox{}, nil
+ 	}
+ 	// TODO(olivernewman): Provide stricter sandboxing for Windows.
  	return genericSandbox{}, nil
- }
- 
++}
++
++// canUseMacSandbox reports whether macOS Seatbelt (sandbox-exec) can apply a
++// restrictive profile in the current process context. Nested sandbox_apply calls
++// inside an outer sandbox (such as Nix's Darwin derivation sandbox during
++// `nix flake check`) fail with exit code 71 ("sandbox_apply: Operation not permitted").
++func canUseMacSandbox() bool {
++	const profile = "(version 1)\n(allow default)\n(deny file-write*)\n(deny network*)"
++	cmd := exec.Command("/usr/bin/sandbox-exec", "-p", profile, "/usr/bin/true")
++	if err := execsupport.Run(context.Background(), cmd); err != nil {
++		exe, exeErr := os.Executable()
++		if exeErr != nil {
++			return false
++		}
++		//#nosec G204
++		probe := exec.Command("/usr/bin/sandbox-exec", "-p", profile, exe, "version")
++		return execsupport.Run(context.Background(), probe) == nil
++	}
++	return true
++}
++
 +// userNamespacesRestricted reports whether AppArmor blocks unprivileged user
 +// namespaces (Ubuntu 24.04+ default: kernel.apparmor_restrict_unprivileged_userns=1).
 +// nsjail then fails with "mount('/', '/', ...): Permission denied", so shac
@@ -23,8 +48,6 @@ index d1e923a..637e18b 100644
 +	//#nosec G304
 +	b, err := os.ReadFile(sysctlPath)
 +	return err == nil && strings.TrimSpace(string(b)) == "1"
-+}
-+
+ }
+ 
  // canUseNsjail reports whether the current process environment supports
- // launching nsjail. When shac runs inside an outer sandbox or container that
- // mounts /proc read-only (such as Fuchsia's testrunner nsjail) or omits /proc,

@@ -80,7 +80,7 @@
         pkgs:
         pkgs.stdenv.mkDerivation {
           pname = "shac-mcp-docs";
-          version = "0.5.0";
+          version = "0.5.1";
           src = lib.fileset.toSource {
             root = ./.;
             fileset = ./docs;
@@ -88,7 +88,7 @@
           npmRoot = "docs";
           npmDeps = pkgs.fetchNpmDeps {
             src = ./docs;
-            hash = "sha256-iTGpZQKBF+PMiAwYqiucnB+qzM7IIAoup2XLYLwQLDE=";
+            hash = "sha256-Usauh7mIO3bLYTOflZEqaWGhBk3k4A6fVvE/uX85IOw=";
           };
           nativeBuildInputs = [
             pkgs.nodejs_22
