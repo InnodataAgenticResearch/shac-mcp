@@ -78,7 +78,7 @@ When bumping a version, update **all three** files in the same PR:
 
 ## Runtime Capability Map
 
-- **Minimum `shac` version (`shac.textproto`):** `0.1.67` (`allow_network: false`)
+- **Minimum `shac` version (`shac.textproto`):** `0.1.72` (`allow_network: false`)
 - **Declared runtime `vars`:** `automated_pr`
 - **Passthrough environment:** `NIX_STORE`
 - **Registered Starlark checks:** 26 total (22 unit-tested in `checks/*_test.star`)

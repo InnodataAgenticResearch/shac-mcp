@@ -62,7 +62,7 @@ Upstream `shac` embeds a Linux `nsjail` binary. On Ubuntu 24.04+ and GitHub Acti
 
 ## Runtime Capability Map
 
-- **Minimum `shac` version (`shac.textproto`):** `0.1.67` (`allow_network: false`)
+- **Minimum `shac` version (`shac.textproto`):** `0.1.72` (`allow_network: false`)
 - **Declared runtime `vars`:** `automated_pr`
 - **Passthrough environment:** `NIX_STORE`
 - **Registered Starlark checks:** 26 total (22 unit-tested in `checks/*_test.star`)

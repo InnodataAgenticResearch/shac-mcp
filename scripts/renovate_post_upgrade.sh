@@ -52,7 +52,19 @@ PY
 fi
 
 SHAC_OUT="$(nix build .#shac --no-link --print-out-paths)"
-"${SHAC_OUT}/bin/shac" version >/dev/null
+SHAC_VER="$("${SHAC_OUT}/bin/shac" version | awk '{print $NF}')"
+SHAC_VER="${SHAC_VER#v}"
+if [[ "${SHAC_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+	python3 - "${SHAC_VER}" <<'PY'
+import pathlib, re, sys
+ver = sys.argv[1]
+p = pathlib.Path("nix/shac.nix")
+text = p.read_text(encoding="utf-8")
+updated = re.sub(r'(\bversion\s*=\s*)"[^"]+";', rf'\1"{ver}";', text, count=1)
+if updated != text:
+    p.write_text(updated, encoding="utf-8")
+PY
+fi
 
 # Shadow contract verification (Stage 1 & 2 of shac-cutover-harness)
 CANDIDATE_OUT="$(nix build .#shac-mcp --no-link --print-out-paths)"
