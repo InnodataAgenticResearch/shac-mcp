@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     shac-src = {
-      url = "github:shac-project/shac/fc6eb8cc758009153636fd68150c6e5d75a82468";
+      url = "github:shac-project/shac/a65b1576cf61261ab89255cc6f4998965f51fe6f";
       flake = false;
     };
   };
