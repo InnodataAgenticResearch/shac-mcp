@@ -1,4 +1,4 @@
-min_shac_version: "0.1.67"
+min_shac_version: "0.1.77"
 allow_network: false
 vars: [
   {

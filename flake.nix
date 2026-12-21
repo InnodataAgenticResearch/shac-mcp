@@ -80,7 +80,7 @@
         pkgs:
         pkgs.stdenv.mkDerivation {
           pname = "shac-mcp-docs";
-          version = "0.5.0";
+          version = "0.5.1";
           src = lib.fileset.toSource {
             root = ./.;
             fileset = ./docs;
