@@ -11,12 +11,12 @@ on:
       pr_number:
         description: "Automated PR number to verify with shac-mcp and approve/automerge"
         required: true
+        type: string
 
 permissions: {}
 
 jobs:
-  policy-and-cutover-verify:
-    name: Verify automated PR via shac-mcp stdio & shadow cutover
+  automerge-gate:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (
@@ -25,176 +25,29 @@ jobs:
           startsWith(github.event.workflow_run.head_branch, 'renovate/') ||
           startsWith(github.event.workflow_run.head_branch, 'auto/') ||
           startsWith(github.event.workflow_run.head_branch, 'dependabot/')
-        )
+        ) &&
+        !startsWith(github.event.workflow_run.head_branch, 'renovate/github-actions') &&
+        !startsWith(github.event.workflow_run.head_branch, 'renovate/major-')
       )
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      pr_number: ${{ steps.meta.outputs.pr_number }}
-      ci_conclusion: ${{ steps.meta.outputs.ci_conclusion }}
-      policy_ok: ${{ steps.verify.outputs.policy_ok }}
-    steps:
-      - name: Resolve automated PR metadata
-        id: meta
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_PR: ${{ inputs.pr_number }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          CI_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-        run: |
-          set -euo pipefail
-          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
-            PR_JSON="$(gh pr view "${INPUT_PR}" --json number,headRefOid,headRefName)"
-            PR_NUM="$(printf '%s' "${PR_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["number"])')"
-            SHA="$(printf '%s' "${PR_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["headRefOid"])')"
-            CONCL="success"
-          else
-            PR_NUM="$(gh pr list --head "${HEAD_BRANCH}" --state open --json number,headRefOid --jq ".[] | select(.headRefOid == \"${HEAD_SHA}\") | .number" | head -n 1)"
-            SHA="${HEAD_SHA}"
-            CONCL="${CI_CONCLUSION}"
-          fi
-          if [[ -z "${PR_NUM}" ]]; then
-            echo "No matching open automated PR found; exiting cleanly."
-            echo "pr_number=" >> "${GITHUB_OUTPUT}"
-            echo "ci_conclusion=${CONCL}" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          echo "pr_number=${PR_NUM}" >> "${GITHUB_OUTPUT}"
-          echo "head_sha=${SHA}" >> "${GITHUB_OUTPUT}"
-          echo "ci_conclusion=${CONCL}" >> "${GITHUB_OUTPUT}"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.meta.outputs.pr_number != ''
-        with:
-          ref: ${{ steps.meta.outputs.head_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-        if: steps.meta.outputs.pr_number != ''
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-
-      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
-        if: steps.meta.outputs.pr_number != ''
-
-      - name: Enforce shac-mcp MCP policy gate (automated_pr=true) & binary contract
-        id: verify
-        if: steps.meta.outputs.pr_number != ''
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin main:refs/remotes/origin/main
-          CANDIDATE="$(nix build .#shac-mcp --no-link --print-out-paths)"
-          "${CANDIDATE}/bin/shac-mcp" --help >/dev/null
-          "${CANDIDATE}/bin/shac-cutover-harness" --help >/dev/null
-          RESP="$(printf '%s\n%s\n%s\n' \
-            '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
-            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shac_check","arguments":{"all_files":false,"diff_base":"origin/main","no_untracked":true,"run_tests":false,"vars":{"automated_pr":"true"}}}}' \
-            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shac_check","arguments":{"all_files":true,"no_untracked":true,"run_tests":true}}}' \
-            | nix develop -c "${CANDIDATE}/bin/shac-mcp")"
-          printf '%s\n' "${RESP}" | python3 -c '
-          import json, sys
-          lines = [json.loads(l) for l in sys.stdin if l.strip()]
-          assert len(lines) == 3, lines
-          for call_msg in lines[1:]:
-              call_res = call_msg["result"]
-              payload = json.loads(call_res["content"][0]["text"])
-              if call_res.get("isError") or not payload.get("ok"):
-                  print(json.dumps(payload, indent=2), file=sys.stderr)
-                  sys.exit(1)
-          '
-          echo "policy_ok=true" >> "${GITHUB_OUTPUT}"
-
-  reviewer-approve-and-automerge:
-    name: Second-identity approval & native GitHub squash auto-merge
-    needs: policy-and-cutover-verify
-    if: >-
-      needs.policy-and-cutover-verify.outputs.pr_number != '' &&
-      needs.policy-and-cutover-verify.outputs.ci_conclusion == 'success' &&
-      needs.policy-and-cutover-verify.outputs.policy_ok == 'true'
-    runs-on: ubuntu-24.04
     permissions:
       contents: write
       pull-requests: write
-    steps:
-      - name: Mint Reviewer GitHub App token (second identity)
-        id: reviewer_app
-        if: vars.REVIEWER_APP_ID != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          app-id: ${{ vars.REVIEWER_APP_ID }}
-          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
-
-      - name: Verify distinct second identity and squash-merge verified automated PR
-        env:
-          APP_TOK: ${{ steps.reviewer_app.outputs.token }}
-          BOT_TOK: ${{ secrets.REVIEWER_BOT_TOKEN }}
-          ACTIONS_TOK: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ needs.policy-and-cutover-verify.outputs.pr_number }}
-        run: |
-          set -euo pipefail
-          RECEIPT="Verified deterministically by \`shac-mcp\` (\`automated_pr=true\`, \`shac test\`, and shadow binary contract probe) with all CI checks green."
-          PR_META="$(GH_TOKEN="${ACTIONS_TOK}" gh pr view "${PR_NUMBER}" --json author,headRefName,body)"
-          PR_HEAD="$(printf '%s' "${PR_META}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["headRefName"])')"
-          AUTOMERGE_DISABLED="$(printf '%s' "${PR_META}" | python3 -c 'import json,sys; d=json.load(sys.stdin); b=d.get("body") or ""; h=d.get("headRefName") or ""; print("true" if ("**Automerge**: Disabled by config" in b or h.startswith("renovate/major-")) else "false")')"
-          if [[ "${EVENT_NAME}" != "workflow_dispatch" && "${AUTOMERGE_DISABLED}" == "true" ]]; then
-            GH_TOKEN="${ACTIONS_TOK}" gh pr comment "${PR_NUMBER}" --body "${RECEIPT} Automerge is disabled by Renovate config for \`${PR_HEAD}\`; awaiting human review."
-            exit 0
-          fi
-          REVIEWER_TOK="${APP_TOK:-${BOT_TOK:-}}"
-          if [[ -n "${REVIEWER_TOK}" ]]; then
-            export GH_TOKEN="${REVIEWER_TOK}"
-            gh pr review "${PR_NUMBER}" --approve --body "${RECEIPT}"
-          else
-            export GH_TOKEN="${ACTIONS_TOK}"
-            PR_AUTHOR="$(printf '%s' "${PR_META}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["author"]["login"])')"
-            if [[ "${PR_AUTHOR}" == "app/github-actions" || "${PR_AUTHOR}" == "github-actions[bot]" ]]; then
-              echo "::error::PR #${PR_NUMBER} was authored by github-actions[bot]; configure vars.REVIEWER_APP_ID + secrets.REVIEWER_APP_PRIVATE_KEY (or secrets.REVIEWER_BOT_TOKEN) to preserve two-identity separation." >&2
-              exit 1
-            fi
-            gh pr comment "${PR_NUMBER}" --body "${RECEIPT}"
-          fi
-          if ! gh pr merge "${PR_NUMBER}" --squash --delete-branch; then
-            gh pr merge "${PR_NUMBER}" --auto --squash --delete-branch
-          fi
-
-  escalate-failed-automated-pr:
-    name: Escalate failing automated PR with shac-mcp diagnostics
-    needs: policy-and-cutover-verify
-    if: >-
-      always() &&
-      needs.policy-and-cutover-verify.outputs.pr_number != '' &&
-      (
-        needs.policy-and-cutover-verify.outputs.ci_conclusion != 'success' ||
-        needs.policy-and-cutover-verify.outputs.policy_ok != 'true'
-      )
-    runs-on: ubuntu-24.04
-    permissions:
-      pull-requests: write
-    steps:
-      - name: Post escalation comment blocking auto-merge
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ needs.policy-and-cutover-verify.outputs.pr_number }}
-          CI_CONCLUSION: ${{ needs.policy-and-cutover-verify.outputs.ci_conclusion }}
-          POLICY_OK: ${{ needs.policy-and-cutover-verify.outputs.policy_ok }}
-        run: |
-          set -euo pipefail
-          gh pr comment "${PR_NUMBER}" --body "Automated PR blocked from auto-merge (\`ci=${CI_CONCLUSION}\`, \`shac_mcp_policy_ok=${POLICY_OK:-false}\`). Run \`shac-mcp\` (\`shac_check\` with \`vars={\"automated_pr\": \"true\"}\`) to remediate within allowed blast radius or escalate to @dannyzen-innodata."
+    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-shac-automerge.yml@5e570544fce6158a840bc29d860fce64b4de4c62 # main
+    with:
+      pr_number: ${{ inputs.pr_number || '' }}
+      head_sha: ${{ github.event.workflow_run.head_sha || '' }}
+      head_branch: ${{ github.event.workflow_run.head_branch || '' }}
+      ci_conclusion: ${{ github.event.workflow_run.conclusion || 'success' }}
+      reviewer_app_id: ${{ vars.REVIEWER_APP_ID }}
+      verify_cmd: 'CANDIDATE="$(nix build .#shac-mcp --no-link --print-out-paths)" && "${CANDIDATE}/bin/shac-mcp" --help >/dev/null && "${CANDIDATE}/bin/shac-cutover-harness" --help >/dev/null'
+    secrets:
+      REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+      REVIEWER_BOT_TOKEN: ${{ secrets.REVIEWER_BOT_TOKEN }}
 
   advance-automerge-queue:
-    name: Rebase next behind auto-merge PR onto main
+    name: Rebase next healthy behind auto-merge PR onto main
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     concurrency:
       group: advance-automerge-queue-main
       cancel-in-progress: false
@@ -205,12 +58,12 @@ jobs:
       - name: Mint Updater GitHub App token (when UPDATER_APP_ID is configured)
         id: updater_app
         if: vars.UPDATER_APP_ID != ''
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ vars.UPDATER_APP_ID }}
           private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
 
-      - name: Update oldest behind auto-merge PR branch to re-trigger pull_request CI
+      - name: Update oldest healthy behind auto-merge PR branch to re-trigger pull_request CI
         env:
           APP_TOK: ${{ steps.updater_app.outputs.token }}
           PAT_TOK: ${{ secrets.RENOVATE_TOKEN }}
@@ -224,7 +77,7 @@ jobs:
           fi
           export GH_TOKEN="${UPDATER_TOK}"
           PRS_JSON="[]"
-          for attempt in 1 2 3 4 5; do
+          for _ in 1 2 3 4 5; do
             PRS_JSON="$(gh pr list --base main --state open --json number,headRefName,isDraft,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup)"
             HAS_UNKNOWN="$(printf '%s' "${PRS_JSON}" | python3 -c 'import json,sys; prs=json.load(sys.stdin); print("true" if any((not p.get("isDraft")) and p.get("autoMergeRequest") and p.get("mergeable") == "UNKNOWN" for p in prs) else "false")')"
             if [[ "${HAS_UNKNOWN}" != "true" ]]; then
@@ -248,13 +101,18 @@ jobs:
               print("")
               sys.exit(0)
           behind = sorted(
-              (p for p in prs if p.get("mergeStateStatus") == "BEHIND" and p.get("mergeable") == "MERGEABLE" and checks_healthy(p)),
+              (
+                  p for p in prs
+                  if p.get("mergeStateStatus") == "BEHIND"
+                  and p.get("mergeable") == "MERGEABLE"
+                  and checks_healthy(p)
+              ),
               key=lambda p: p["number"],
           )
           print(behind[0]["number"] if behind else "")
           ')"
           if [[ -z "${NEXT_PR}" ]]; then
-            echo "No behind auto-merge PR requires rebasing right now."
+            echo "No healthy behind auto-merge PR requires rebasing right now."
             exit 0
           fi
           echo "Advancing behind auto-merge PR #${NEXT_PR} onto main..."

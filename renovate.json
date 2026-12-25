@@ -7,16 +7,23 @@
   "branchPrefix": "renovate/",
   "timezone": "UTC",
   "schedule": [
-    "at any time"
+    "before 5am on monday"
   ],
-  "prHourlyLimit": 0,
-  "prConcurrentLimit": 0,
+  "prHourlyLimit": 2,
+  "prConcurrentLimit": 5,
+  "minimumReleaseAge": "2 days",
   "nix": {
     "enabled": true
   },
   "groupName": "lockstep-toolchain-and-deps",
   "groupSlug": "lockstep-toolchain-and-deps",
   "separateMinorPatch": false,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "schedule": [
+      "at any time"
+    ]
+  },
   "lockFileMaintenance": {
     "enabled": true,
     "automerge": true,
@@ -68,17 +75,32 @@
       "enabled": false
     },
     {
-      "description": "Disable automated GitHub Actions workflow edits (protected by automated_pr_blast_radius)",
+      "description": "Disable routine Renovate npm override rewrites to prevent npm EOVERRIDE; managed via vulnerabilityAlerts and lockFileMaintenance",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchDepTypes": [
+        "overrides"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Group SHA-pinned GitHub Actions updates into a dedicated weekly human-reviewed PR (protected by automated_pr_blast_radius)",
       "matchManagers": [
         "github-actions"
       ],
-      "enabled": false
+      "enabled": true,
+      "groupName": "github-actions",
+      "groupSlug": "github-actions",
+      "automerge": false
     },
     {
       "description": "Require human review on major semver jumps",
       "matchUpdateTypes": [
         "major"
       ],
+      "groupName": "major-dependencies",
+      "groupSlug": "major-dependencies",
       "automerge": false
     }
   ],

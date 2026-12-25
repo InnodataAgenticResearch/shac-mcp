@@ -2238,7 +2238,8 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     assert syntax_check.returncode == 0, syntax_check.stderr
 
     renovate_cfg = json.loads((live_root / "renovate.json").read_text(encoding="utf-8"))
-    assert renovate_cfg["schedule"] == ["at any time"]
+    assert renovate_cfg["schedule"] == ["before 5am on monday"]
+    assert renovate_cfg["prHourlyLimit"] == 2
     assert renovate_cfg["rebaseWhen"] == "behind-base-branch"
     assert renovate_cfg["automergeStrategy"] == "squash"
     file_filters = set(renovate_cfg["postUpgradeTasks"]["fileFilters"])
@@ -2258,16 +2259,21 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     assert lockstep_rules[0].get("matchPackageNames") == ["*"]
     assert renovate_cfg.get("skipArtifactsUpdate") is True
     assert renovate_cfg["lockFileMaintenance"].get("skipArtifactsUpdate") is False
-    gha_disabled = [
+    gha_rules = [
         r
         for r in pkg_rules
-        if r.get("matchManagers") == ["github-actions"] and r.get("enabled") is False
+        if r.get("matchManagers") == ["github-actions"]
+        and r.get("enabled") is True
+        and r.get("groupName") == "github-actions"
+        and r.get("automerge") is False
     ]
-    assert len(gha_disabled) == 1
+    assert len(gha_rules) == 1
 
     renovate_wf = (live_root / ".github" / "workflows" / "renovate.yml").read_text(
         encoding="utf-8",
     )
+    assert "schedule:" not in renovate_wf
+    assert "workflow_dispatch:" in renovate_wf
     assert "renovatebot/github-action" not in renovate_wf
     assert "nixpkgs#uv" in renovate_wf
     assert "RENOVATE_ALLOWED_COMMANDS" in renovate_wf
@@ -2277,7 +2283,17 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     assert 'mv "${REQ_OUT}" .github/requirements-ci.txt' in script_text
 
     dependabot_yml = (live_root / ".github" / "dependabot.yml").read_text(encoding="utf-8")
-    assert dependabot_yml.count("open-pull-requests-limit: 0") >= 2
+    assert dependabot_yml.count("open-pull-requests-limit: 0") == 3
+
+    codeql_wf = (live_root / ".github" / "workflows" / "codeql.yml").read_text(encoding="utf-8")
+    assert "915412ff" not in codeql_wf
+    assert "536ab0cf61cdc964bbc218ac93b5274e7c297b2c" in codeql_wf
+    scorecard_wf = (live_root / ".github" / "workflows" / "scorecard.yml").read_text(
+        encoding="utf-8",
+    )
+    assert "97e0a36" not in scorecard_wf
+    ci_wf = (live_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "--var=automated_pr=true" not in ci_wf
 
     docs_pkg = json.loads((live_root / "docs" / "package.json").read_text(encoding="utf-8"))
     assert "css-what" in docs_pkg.get("overrides", {})
@@ -2294,13 +2310,14 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     automerge_wf = (live_root / ".github" / "workflows" / "automerge-review.yml").read_text(
         encoding="utf-8",
     )
-    assert "ACTIONS_TOK: ${{ secrets.GITHUB_TOKEN }}" in automerge_wf
     assert (
-        'PR_AUTHOR == "app/github-actions"' in automerge_wf or "app/github-actions" in automerge_wf
+        "InnodataAgenticResearch/.github/.github/workflows/reusable-shac-automerge.yml@"
+        in automerge_wf
     )
-    assert "**Automerge**: Disabled by config" in automerge_wf
+    assert "renovate/github-actions" in automerge_wf
+    assert "renovate/major-" in automerge_wf
     assert "advance-automerge-queue:" in automerge_wf
-    assert "--squash --delete-branch" in automerge_wf
+    assert "checks_healthy" in automerge_wf
 
 
 def test_apply_span_replacements_and_affected_lines_diff_parsing() -> None:
