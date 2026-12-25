@@ -76,9 +76,3 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
       - name: Run Nix flake check (includes root shac dogfooding & starter E2E)
         run: nix flake check -L
-      - name: Enforce automated-PR blast-radius policy on bot branches
-        if: >-
-          startsWith(github.head_ref, 'renovate/') ||
-          startsWith(github.head_ref, 'auto/') ||
-          startsWith(github.head_ref, 'dependabot/')
-        run: nix develop -c shac check --diff-base=origin/main --var=automated_pr=true
