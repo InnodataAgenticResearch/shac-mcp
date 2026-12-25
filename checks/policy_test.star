@@ -15,6 +15,8 @@ load(
     "no_unpinned_github_actions",
     "semver_version_sync",
     "spdx_license_headers",
+    "no_unpinned_workflow_flake_refs",
+    "no_internal_tracker_refs",
 )
 
 def test_no_unpinned_github_actions():
@@ -219,3 +221,39 @@ def test_no_heap_limit_bandaids():
         "docs/assets/demo.gif": flag + "\n",
     })
     asserts.eq([(f.filepath, f.line) for f in res.findings], [("scripts/build.sh", 1)])
+
+
+def test_no_unpinned_workflow_flake_refs():
+    """no_unpinned_workflow_flake_refs flags violations and passes clean fixtures."""
+    bad = testing.run(
+        no_unpinned_workflow_flake_refs,
+        files = {
+            '.github/workflows/ci.yml': 'steps:\n  - run: nix build github:InnodataAgenticResearch/shac-mcp#shac-mcp\n'
+        },
+    )
+    asserts.eq(len(bad.findings) > 0, True)
+    clean = testing.run(
+        no_unpinned_workflow_flake_refs,
+        files = {
+            '.github/workflows/ci.yml': 'steps:\n  - run: nix build github:InnodataAgenticResearch/shac-mcp/16242a8bcc7017c55e1f2bdb73002a646172e805#shac-mcp\n'
+        },
+    )
+    asserts.eq(clean.findings, ())
+
+
+def test_no_internal_tracker_refs():
+    """no_internal_tracker_refs flags violations and passes clean fixtures."""
+    bad = testing.run(
+        no_internal_tracker_refs,
+        files = {
+            'README.md': 'Resolved via INN-1346.\n'
+        },
+    )
+    asserts.eq(len(bad.findings) > 0, True)
+    clean = testing.run(
+        no_internal_tracker_refs,
+        files = {
+            'README.md': 'Resolved via upstream issue #42.\n'
+        },
+    )
+    asserts.eq(clean.findings, ())

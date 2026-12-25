@@ -2275,9 +2275,10 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     assert "schedule:" not in renovate_wf
     assert "workflow_dispatch:" in renovate_wf
     assert "renovatebot/github-action" not in renovate_wf
-    assert "nixpkgs#uv" in renovate_wf
-    assert "RENOVATE_ALLOWED_COMMANDS" in renovate_wf
-    assert "renovate_post_upgrade" in renovate_wf
+    assert (
+        "InnodataAgenticResearch/.github/.github/workflows/reusable-renovate-nix.yml@"
+        in renovate_wf
+    )
     assert "-o .github/requirements-ci.txt" not in script_text
     assert '-o "${REQ_OUT}"' in script_text
     assert 'mv "${REQ_OUT}" .github/requirements-ci.txt' in script_text
@@ -2317,7 +2318,10 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
     assert "renovate/github-actions" in automerge_wf
     assert "renovate/major-" in automerge_wf
     assert "advance-automerge-queue:" in automerge_wf
-    assert "checks_healthy" in automerge_wf
+    assert (
+        "InnodataAgenticResearch/.github/.github/workflows/reusable-automerge-queue.yml@"
+        in automerge_wf
+    )
 
 
 def test_apply_span_replacements_and_affected_lines_diff_parsing() -> None:

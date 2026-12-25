@@ -32,7 +32,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-shac-automerge.yml@5e570544fce6158a840bc29d860fce64b4de4c62 # main
+    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-shac-automerge.yml@dfd655d0ac3487405aa30a97cbf844522eae2753 # main
     with:
       pr_number: ${{ inputs.pr_number || '' }}
       head_sha: ${{ github.event.workflow_run.head_sha || '' }}
@@ -45,77 +45,13 @@ jobs:
       REVIEWER_BOT_TOKEN: ${{ secrets.REVIEWER_BOT_TOKEN }}
 
   advance-automerge-queue:
-    name: Rebase next healthy behind auto-merge PR onto main
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-26.04
-    concurrency:
-      group: advance-automerge-queue-main
-      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write
-    steps:
-      - name: Mint Updater GitHub App token (when UPDATER_APP_ID is configured)
-        id: updater_app
-        if: vars.UPDATER_APP_ID != ''
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          app-id: ${{ vars.UPDATER_APP_ID }}
-          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
-
-      - name: Update oldest healthy behind auto-merge PR branch to re-trigger pull_request CI
-        env:
-          APP_TOK: ${{ steps.updater_app.outputs.token }}
-          PAT_TOK: ${{ secrets.RENOVATE_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          UPDATER_TOK="${APP_TOK:-${PAT_TOK:-}}"
-          if [[ -z "${UPDATER_TOK}" ]]; then
-            echo "::warning::Skipping branch auto-update: configure vars.UPDATER_APP_ID + secrets.UPDATER_APP_PRIVATE_KEY or secrets.RENOVATE_TOKEN so branch updates trigger pull_request CI."
-            exit 0
-          fi
-          export GH_TOKEN="${UPDATER_TOK}"
-          PRS_JSON="[]"
-          for _ in 1 2 3 4 5; do
-            PRS_JSON="$(gh pr list --base main --state open --json number,headRefName,isDraft,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup)"
-            HAS_UNKNOWN="$(printf '%s' "${PRS_JSON}" | python3 -c 'import json,sys; prs=json.load(sys.stdin); print("true" if any((not p.get("isDraft")) and p.get("autoMergeRequest") and p.get("mergeable") == "UNKNOWN" for p in prs) else "false")')"
-            if [[ "${HAS_UNKNOWN}" != "true" ]]; then
-              break
-            fi
-            sleep 2
-          done
-          NEXT_PR="$(printf '%s' "${PRS_JSON}" | python3 -c '
-          import json, sys
-          def checks_healthy(p):
-              for c in p.get("statusCheckRollup") or []:
-                  concl = (c.get("conclusion") or c.get("state") or "").upper()
-                  if concl in ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "ERROR"):
-                      return False
-              return True
-          prs = [
-              p for p in json.load(sys.stdin)
-              if not p.get("isDraft") and p.get("autoMergeRequest") is not None
-          ]
-          if any(p.get("mergeStateStatus") in ("CLEAN", "HAS_HOOKS") for p in prs):
-              print("")
-              sys.exit(0)
-          behind = sorted(
-              (
-                  p for p in prs
-                  if p.get("mergeStateStatus") == "BEHIND"
-                  and p.get("mergeable") == "MERGEABLE"
-                  and checks_healthy(p)
-              ),
-              key=lambda p: p["number"],
-          )
-          print(behind[0]["number"] if behind else "")
-          ')"
-          if [[ -z "${NEXT_PR}" ]]; then
-            echo "No healthy behind auto-merge PR requires rebasing right now."
-            exit 0
-          fi
-          echo "Advancing behind auto-merge PR #${NEXT_PR} onto main..."
-          if ! gh pr update-branch "${NEXT_PR}" --rebase; then
-            gh pr update-branch "${NEXT_PR}"
-          fi
+    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-automerge-queue.yml@dfd655d0ac3487405aa30a97cbf844522eae2753 # main
+    with:
+      updater_app_id: ${{ vars.UPDATER_APP_ID }}
+    secrets:
+      UPDATER_APP_PRIVATE_KEY: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+      RENOVATE_TOKEN: ${{ secrets.RENOVATE_TOKEN }}
