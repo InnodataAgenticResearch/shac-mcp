@@ -289,6 +289,57 @@ def no_secrets_in_workflow_if_conditionals(ctx):
                     message = "GitHub Actions forbids `secrets.*` directly in `if:` conditionals; gate on `vars.*` or job `env:` instead.",
                 )
 
+
+def no_unpinned_workflow_flake_refs(ctx):
+    """Every `github:<owner>/<repo>` Nix flake reference in `.github/workflows/*.yml` must pin a 40-char SHA."""
+    for path in ctx.scm.affected_files():
+        if not path.startswith(".github/workflows/") or not (path.endswith(".yml") or path.endswith(".yaml")):
+            continue
+        lines = str(ctx.io.read_file(path)).splitlines()
+        for idx, line in enumerate(lines, 1):
+            if ctx.re.match(r"^\s*#", line):
+                continue
+            m = ctx.re.match(r".*(github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s\"'#]+)?(?:#[^\s\"']+)?).*", line)
+            if not m:
+                continue
+            flake_ref = m.groups[1]
+            if not ctx.re.match(r"^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[0-9a-f]{40}(?:#.+)?$", flake_ref):
+                ctx.emit.finding(
+                    level = "error",
+                    filepath = path,
+                    line = idx,
+                    message = "Workflow Nix flake reference '%s' must pin a full 40-character commit SHA." % flake_ref,
+                )
+
+
+def no_internal_tracker_refs(ctx):
+    """Forbid internal Linear or Beads tracker IDs in public repo files."""
+    for path in ctx.scm.affected_files():
+        if (
+            path.startswith("checks/") or
+            path.endswith(".gif") or
+            path.endswith(".png") or
+            path.endswith(".jpg") or
+            path.endswith(".jpeg") or
+            path.endswith(".ico") or
+            path.endswith(".webp") or
+            path.endswith(".pdf") or
+            path.endswith(".woff") or
+            path.endswith(".woff2")
+        ):
+            continue
+        lines = str(ctx.io.read_file(path)).splitlines()
+        for idx, line in enumerate(lines, 1):
+            m = ctx.re.match(r".*\b(INN-[0-9]+|makor-(?:[a-z]*[0-9][a-z0-9]{1,4}|[a-z]{3,4}\.[0-9]+)(?:\.[0-9]+)*)\b.*", line)
+            if m:
+                ctx.emit.finding(
+                    level = "error",
+                    filepath = path,
+                    line = idx,
+                    message = "Do not reference internal tracker ID '%s' in public repository files." % m.groups[1],
+                )
+
+
 def register_policy_checks():
     shac.register_check(no_unpinned_github_actions)
     shac.register_check(no_unittest_mock_in_tests)
@@ -303,3 +354,5 @@ def register_policy_checks():
     shac.register_check(automated_pr_blast_radius)
     shac.register_check(gate_integrity_invariants)
     shac.register_check(no_secrets_in_workflow_if_conditionals)
+    shac.register_check(no_unpinned_workflow_flake_refs)
+    shac.register_check(no_internal_tracker_refs)

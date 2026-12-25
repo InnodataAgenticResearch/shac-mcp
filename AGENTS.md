@@ -81,7 +81,7 @@ When bumping a version, update **all three** files in the same PR:
 - **Minimum `shac` version (`shac.textproto`):** `0.1.77` (`allow_network: false`)
 - **Declared runtime `vars`:** `automated_pr`
 - **Passthrough environment:** `NIX_STORE`
-- **Registered Starlark checks:** 26 total (22 unit-tested in `checks/*_test.star`)
+- **Registered Starlark checks:** 28 total (24 unit-tested in `checks/*_test.star`)
 
 | Check | Source | Tested | Summary |
 | --- | --- | --- | --- |
@@ -98,6 +98,8 @@ When bumping a version, update **all three** files in the same PR:
 | `no_tracked_beads` | `checks/policy.star` | yes | Local beads issue databases (.beads/) must never be committed. |
 | `no_heap_limit_bandaids` | `checks/policy.star` | yes | Forbid `--max-old-space-size` memory-leak workarounds in code or configs. |
 | `no_secrets_in_workflow_if_conditionals` | `checks/policy.star` | yes | Forbid `secrets.*` inside GitHub Actions `if:` expressions (rejected at workflow parse time). |
+| `no_unpinned_workflow_flake_refs` | `checks/policy.star` | yes | Every `github:<owner>/<repo>` Nix flake reference in `.github/workflows/*.yml` must pin a 40-char SHA. |
+| `no_internal_tracker_refs` | `checks/policy.star` | yes | Forbid internal Linear or Beads tracker IDs in public repo files. |
 | `_rel` | `checks/tools.star` | no | Path relative to the repo root (tools sometimes print absolute paths). |
 | `_format` | `checks/tools.star` | yes | Runs `cmd` on each affected file via stdin in parallel; a different stdout is a fix. |
 | `prettier` | `checks/tools.star` | yes | JavaScript and CSS formatting (prettier), e.g. the docs site config. |
