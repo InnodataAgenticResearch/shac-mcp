@@ -76,3 +76,10 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
       - name: Run Nix flake check (includes root shac dogfooding & starter E2E)
         run: nix flake check -L
+
+  pr-hygiene:
+    if: github.event_name == 'pull_request'
+    permissions:
+      pull-requests: read
+      contents: read
+    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-pr-hygiene.yml@5e570544fce6158a840bc29d860fce64b4de4c62 # main

@@ -32,13 +32,14 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-shac-automerge.yml@84b37587eb0634f7a7f57cdfb428b1b60dd519dd # main
+    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-shac-automerge.yml@5e570544fce6158a840bc29d860fce64b4de4c62 # main
     with:
       pr_number: ${{ inputs.pr_number || '' }}
       head_sha: ${{ github.event.workflow_run.head_sha || '' }}
       head_branch: ${{ github.event.workflow_run.head_branch || '' }}
       ci_conclusion: ${{ github.event.workflow_run.conclusion || 'success' }}
       reviewer_app_id: ${{ vars.REVIEWER_APP_ID }}
+      verify_cmd: 'CANDIDATE="$(nix build .#shac-mcp --no-link --print-out-paths)" && "${CANDIDATE}/bin/shac-mcp" --help >/dev/null && "${CANDIDATE}/bin/shac-cutover-harness" --help >/dev/null'
     secrets:
       REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
       REVIEWER_BOT_TOKEN: ${{ secrets.REVIEWER_BOT_TOKEN }}
