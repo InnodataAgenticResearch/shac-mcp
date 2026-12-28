@@ -6,8 +6,9 @@
 # 1. Refreshes shac-src in flake.lock when flake.nix changes and recomputes Go vendorHash in
 #    nix/shac.nix (via Mic92/nix-update or Nix fixed-output hash mismatch extraction).
 # 2. Recomputes docs npmDeps.hash in flake.nix when docs/package-lock.json changes.
-# 3. Validates the candidate shac-mcp binary contract and enforces shac test +
-#    diff-scoped automated_pr=true policy checks before Renovate opens/updates the PR.
+# 3. Validates the candidate shac-mcp binary contract and enforces shac test, shac check --all,
+#    and fail-closed automated_pr=true blast-radius checks (exempting pure .github/workflows/*.yml
+#    updates only on human-reviewed renovate/github-actions* and renovate/major-* branches).
 
 set -euo pipefail
 
@@ -136,10 +137,64 @@ for line in pathlib.Path(".github/requirements-ci.txt").read_text(encoding="utf-
 ' >"${REQ_SPEC}"
 	rm -f "${REQ_OUT}"
 	"${UV_CMD[@]}" pip compile --universal --generate-hashes --no-header --no-annotate --python-version 3.12 --quiet "${REQ_SPEC}" -o "${REQ_OUT}"
-	mv "${REQ_OUT}" .github/requirements-ci.txt
+	if ! cmp -s "${REQ_OUT}" .github/requirements-ci.txt; then
+		mv "${REQ_OUT}" .github/requirements-ci.txt
+	fi
 fi
 
-# Deterministic policy-as-test & automated-PR blast-radius gate (diff-scoped for automated_pr=true)
+# Fail-closed automated-PR blast-radius gate:
+# Renovate executes postUpgradeTasks while HEAD is checked out on baseBranch (main) and supplies
+# {{{branchName}}} via RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE (configured in renovate.json).
+# .github/workflows/automerge-review.yml excludes renovate/github-actions* and renovate/major-* from
+# auto-merge so those PRs require human review, while gating all auto-merged renovate/* branches with
+# --var=automated_pr=true. Skip --var=automated_pr=true here if and only if:
+#   1. RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE is a readable regular file containing a single-line
+#      branch matching renovate/github-actions, renovate/github-actions/*, or renovate/major-*, AND
+#   2. The non-empty working-tree diff (tracked + untracked) modifies ONLY top-level
+#      .github/workflows/*.yml or .github/workflows/*.yaml files.
+# All other branches, missing/empty/multiline data files, git errors, nested subdirectories,
+# governance/policy edits, and mixed diffs fail closed.
+should_run_automated_pr_blast_radius() {
+	local data_file="${RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE:-}"
+	local branch raw_data tracked untracked combined line has_files=0
+	if [[ -z "${data_file}" || ! -f "${data_file}" || -L "${data_file}" || ! -r "${data_file}" ]]; then
+		return 0
+	fi
+	raw_data="$(<"${data_file}")" || return 0
+	if [[ "${raw_data}" == *$'\n'* || "${raw_data}" == *$'\r'* ]]; then
+		return 0
+	fi
+	branch="${raw_data}"
+	case "${branch}" in
+	renovate/github-actions | renovate/github-actions/* | renovate/major-*) ;;
+	*)
+		return 0
+		;;
+	esac
+	tracked="$(git diff --no-renames --name-only HEAD --)" || return 0
+	untracked="$(git ls-files --others --exclude-standard)" || return 0
+	combined="$(printf '%s\n%s\n' "${tracked}" "${untracked}")"
+	while IFS= read -r line; do
+		[[ -z "${line}" ]] && continue
+		has_files=1
+		case "${line}" in
+		.github/workflows/*/*)
+			return 0
+			;;
+		.github/workflows/*.yml | .github/workflows/*.yaml) ;;
+		*)
+			return 0
+			;;
+		esac
+	done <<<"${combined}"
+	if [[ "${has_files}" -eq 1 ]]; then
+		return 1
+	fi
+	return 0
+}
+
 nix develop -c shac test
-nix develop -c shac check --diff-base=HEAD --var=automated_pr=true
+if should_run_automated_pr_blast_radius; then
+	nix develop -c shac check --diff-base=HEAD --var=automated_pr=true
+fi
 nix develop -c shac check --all

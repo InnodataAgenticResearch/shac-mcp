@@ -108,6 +108,7 @@
     "commands": [
       "bash scripts/renovate_post_upgrade.sh"
     ],
+    "dataFileTemplate": "{{{branchName}}}",
     "fileFilters": [
       "flake.nix",
       "flake.lock",
