@@ -143,28 +143,44 @@ for line in pathlib.Path(".github/requirements-ci.txt").read_text(encoding="utf-
 fi
 
 # Fail-closed automated-PR blast-radius gate:
+# Renovate executes postUpgradeTasks while HEAD is checked out on baseBranch (main) and supplies
+# {{{branchName}}} via RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE (configured in renovate.json).
 # .github/workflows/automerge-review.yml excludes renovate/github-actions* and renovate/major-* from
 # auto-merge so those PRs require human review, while gating all auto-merged renovate/* branches with
 # --var=automated_pr=true. Skip --var=automated_pr=true here if and only if:
-#   1. The branch is explicitly renovate/github-actions, renovate/github-actions/*, or renovate/major-*, AND
-#   2. The non-empty working-tree diff (tracked + untracked) modifies ONLY .github/workflows/*.yml or *.yaml.
-# All other branches, detached/unknown HEAD states, governance/policy edits, and mixed diffs fail closed.
+#   1. RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE is a readable regular file containing a single-line
+#      branch matching renovate/github-actions, renovate/github-actions/*, or renovate/major-*, AND
+#   2. The non-empty working-tree diff (tracked + untracked) modifies ONLY top-level
+#      .github/workflows/*.yml or .github/workflows/*.yaml files.
+# All other branches, missing/empty/multiline data files, git errors, nested subdirectories,
+# governance/policy edits, and mixed diffs fail closed.
 should_run_automated_pr_blast_radius() {
-	local branch tracked untracked combined line has_files=0
-	branch="${RENOVATE_BRANCH:-$(git symbolic-ref --short -q HEAD 2>/dev/null || true)}"
+	local data_file="${RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE:-}"
+	local branch raw_data tracked untracked combined line has_files=0
+	if [[ -z "${data_file}" || ! -f "${data_file}" || -L "${data_file}" || ! -r "${data_file}" ]]; then
+		return 0
+	fi
+	raw_data="$(<"${data_file}")" || return 0
+	if [[ "${raw_data}" == *$'\n'* || "${raw_data}" == *$'\r'* ]]; then
+		return 0
+	fi
+	branch="${raw_data}"
 	case "${branch}" in
 	renovate/github-actions | renovate/github-actions/* | renovate/major-*) ;;
 	*)
 		return 0
 		;;
 	esac
-	tracked="$(git diff --name-only HEAD)"
-	untracked="$(git ls-files --others --exclude-standard)"
+	tracked="$(git diff --name-only HEAD)" || return 0
+	untracked="$(git ls-files --others --exclude-standard)" || return 0
 	combined="$(printf '%s\n%s\n' "${tracked}" "${untracked}")"
 	while IFS= read -r line; do
 		[[ -z "${line}" ]] && continue
 		has_files=1
 		case "${line}" in
+		.github/workflows/*/*)
+			return 0
+			;;
 		.github/workflows/*.yml | .github/workflows/*.yaml) ;;
 		*)
 			return 0
