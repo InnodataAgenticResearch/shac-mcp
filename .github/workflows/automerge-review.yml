@@ -32,7 +32,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-shac-automerge.yml@dfd655d0ac3487405aa30a97cbf844522eae2753 # main
+    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-shac-automerge.yml@195b9f3d7161550e25331ca37f55df4008384245 # main
     with:
       pr_number: ${{ inputs.pr_number || '' }}
       head_sha: ${{ github.event.workflow_run.head_sha || '' }}
@@ -49,7 +49,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-automerge-queue.yml@dfd655d0ac3487405aa30a97cbf844522eae2753 # main
+    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-automerge-queue.yml@195b9f3d7161550e25331ca37f55df4008384245 # main
     with:
       updater_app_id: ${{ vars.UPDATER_APP_ID }}
     secrets:

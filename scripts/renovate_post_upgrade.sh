@@ -122,8 +122,9 @@ if ! git diff --quiet -- flake.nix nix/shac.nix; then
 	nix develop -c nixfmt flake.nix nix/shac.nix
 fi
 
-# Always ensure SHA256 wheel/sdist hashes in .github/requirements-ci.txt match pinned versions (idempotent & fail closed)
-if [[ -f .github/requirements-ci.txt ]]; then
+# Recompile SHA256 wheel/sdist hashes in .github/requirements-ci.txt only when Python/Nix inputs changed
+# (never mutate .github/requirements-ci.txt during pure .github/workflows/*.yml human-reviewed bumps).
+if [[ -f .github/requirements-ci.txt ]] && ! git diff --quiet HEAD -- .github/requirements-ci.txt pyproject.toml flake.lock; then
 	UV_CMD=(uv)
 	if ! command -v uv >/dev/null 2>&1; then
 		UV_CMD=(nix shell --inputs-from . nixpkgs#uv -c uv)
