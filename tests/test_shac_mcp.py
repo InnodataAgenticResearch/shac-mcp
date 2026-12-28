@@ -2327,10 +2327,13 @@ def test_renovate_and_automated_pr_pipeline_invariants() -> None:
 
 def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Path) -> None:
     import os
+    import shutil
     import subprocess
 
     live_root = Path(__file__).resolve().parents[1]
     script_path = live_root / "scripts" / "renovate_post_upgrade.sh"
+    bash_bin = shutil.which("bash")
+    assert bash_bin is not None
 
     fake_bin = tmp_path / "fake-bin"
     fake_out = tmp_path / "fake-out" / "bin"
@@ -2338,9 +2341,9 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
     fake_out.mkdir(parents=True)
 
     for tool_name, body in (
-        ("shac", '#!/usr/bin/env bash\necho "shac v0.1.77"\n'),
-        ("shac-mcp", "#!/usr/bin/env bash\nexit 0\n"),
-        ("shac-cutover-harness", "#!/usr/bin/env bash\nexit 0\n"),
+        ("shac", f"#!{bash_bin}\necho 'shac v0.1.77'\n"),
+        ("shac-mcp", f"#!{bash_bin}\nexit 0\n"),
+        ("shac-cutover-harness", f"#!{bash_bin}\nexit 0\n"),
     ):
         tool_file = fake_out / tool_name
         tool_file.write_text(body, encoding="utf-8")
@@ -2348,7 +2351,7 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
 
     fake_nix = fake_bin / "nix"
     fake_nix.write_text(
-        "#!/usr/bin/env bash\n"
+        f"#!{bash_bin}\n"
         "set -euo pipefail\n"
         'printf "%s\\n" "$*" >> "${FAKE_NIX_LOG}"\n'
         'if [[ "${1:-}" == "build" ]]; then\n'
@@ -2357,7 +2360,8 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
         "  fi\n"
         "  exit 0\n"
         "fi\n"
-        'if [[ "$*" == *"--var=automated_pr=true"* && "${FAIL_ON_AUTOMATED_PR:-0}" == "1" ]]; then\n'
+        'if [[ "$*" == *"--var=automated_pr=true"* '
+        '&& "${FAIL_ON_AUTOMATED_PR:-0}" == "1" ]]; then\n'
         "  echo 'automated_pr_blast_radius: protected file modified' >&2\n"
         "  exit 1\n"
         "fi\n"
@@ -2398,7 +2402,7 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
         *,
         fail_on_auto: bool,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-        log_file = repo / ".fake-nix.log"
+        log_file = tmp_path / f"{repo.name}.fake-nix.log"
         if log_file.exists():
             log_file.unlink()
         env = dict(os.environ)
@@ -2419,7 +2423,7 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
             log_file.unlink()
         return proc, calls
 
-    # 1. Human-reviewed renovate/github-actions editing only .github/workflows/*.yml skips automated_pr=true
+    # 1. Human-reviewed renovate/github-actions workflow-only edit skips automated_pr=true
     r_gha = _init_repo("gha-wf", "renovate/github-actions")
     (r_gha / ".github" / "workflows" / "ci.yml").write_text("name: CI v2\n", encoding="utf-8")
     p1, c1 = _run_script(r_gha, fail_on_auto=True)
@@ -2428,7 +2432,7 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
     assert "develop -c shac check --all" in c1
     assert not any("--var=automated_pr=true" in c for c in c1)
 
-    # 2. Human-reviewed renovate/major-* editing many workflow files (>128 KB diff list -> zero SIGPIPE)
+    # 2. Human-reviewed renovate/major-* with >128 KB workflow diff has zero SIGPIPE
     r_maj = _init_repo("major-wf", "renovate/major-major-dependencies")
     for idx in range(2500):
         wf = r_maj / ".github" / "workflows" / f"extra_workflow_padding_name_{idx:04d}.yaml"
@@ -2437,7 +2441,7 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
     assert p2.returncode == 0, p2.stderr
     assert not any("--var=automated_pr=true" in c for c in c2)
 
-    # 3. Auto-merged renovate/lockstep-toolchain-and-deps editing .github/workflows/ci.yml FAILS CLOSED
+    # 3. Auto-merged renovate/lockstep-toolchain-and-deps editing ci.yml fails closed
     r_lock = _init_repo("lockstep-wf", "renovate/lockstep-toolchain-and-deps")
     (r_lock / ".github" / "workflows" / "ci.yml").write_text("name: Tampered\n", encoding="utf-8")
     p3, c3 = _run_script(r_lock, fail_on_auto=True)
@@ -2451,7 +2455,7 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
     assert p4.returncode != 0
     assert any("--var=automated_pr=true" in c for c in c4)
 
-    # 5. renovate/github-actions editing checks/policy.star or AGENTS.md or mixed diff FAILS CLOSED
+    # 5. renovate/github-actions editing policy, untracked policy, mixed, or empty diff
     for label, touched in (
         ("gha-policy", ["checks/policy.star"]),
         ("gha-agents", ["AGENTS.md"]),
