@@ -2370,6 +2370,9 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
         encoding="utf-8",
     )
     fake_nix.chmod(0o755)
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text(f"#!{bash_bin}\nexit 0\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
 
     def _init_repo(name: str, *, detached: bool = False) -> Path:
         repo = tmp_path / name
@@ -2461,9 +2464,11 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
     symlink_df.symlink_to(target_df)
     for bad_label, df_val, df_override in (
         ("lockstep", "renovate/lockstep-toolchain-and-deps", None),
+        ("spoof-prefix", "renovate/github-actions-spoof", None),
         ("unset", None, None),
         ("empty", "", None),
         ("multiline", "renovate/github-actions\nextra", None),
+        ("crlf", "renovate/github-actions\r\n", None),
         ("missing", None, tmp_path / "does-not-exist.tmp"),
         ("symlink", None, symlink_df),
     ):
@@ -2513,6 +2518,21 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
             assert p_bad.returncode != 0, label
         else:
             assert p_bad.returncode == 0, label
+
+    # 6. Staged git mv of protected file into .github/workflows/*.yml fails closed (--no-renames)
+    r_mv = _init_repo("gha-staged-rename")
+    subprocess.run(
+        ["git", "mv", "checks/policy.star", ".github/workflows/renamed.yml"],
+        cwd=r_mv,
+        check=True,
+    )
+    p_mv, c_mv = _run_script(
+        r_mv,
+        data_file_content="renovate/github-actions",
+        fail_on_auto=True,
+    )
+    assert p_mv.returncode != 0
+    assert any("--var=automated_pr=true" in c for c in c_mv)
 
 
 def test_apply_span_replacements_and_affected_lines_diff_parsing() -> None:

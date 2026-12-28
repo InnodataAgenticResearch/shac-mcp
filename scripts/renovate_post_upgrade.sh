@@ -171,7 +171,7 @@ should_run_automated_pr_blast_radius() {
 		return 0
 		;;
 	esac
-	tracked="$(git diff --name-only HEAD)" || return 0
+	tracked="$(git diff --no-renames --name-only HEAD --)" || return 0
 	untracked="$(git ls-files --others --exclude-standard)" || return 0
 	combined="$(printf '%s\n%s\n' "${tracked}" "${untracked}")"
 	while IFS= read -r line; do
