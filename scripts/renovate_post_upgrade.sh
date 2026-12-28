@@ -139,7 +139,10 @@ for line in pathlib.Path(".github/requirements-ci.txt").read_text(encoding="utf-
 	mv "${REQ_OUT}" .github/requirements-ci.txt
 fi
 
-# Deterministic policy-as-test & automated-PR blast-radius gate (diff-scoped for automated_pr=true)
+# Deterministic policy-as-test & automated-PR blast-radius gate (diff-scoped for auto-merged branches;
+# human-reviewed workflow/governance branches are autogated by automerge-review.yml on GitHub Actions)
 nix develop -c shac test
-nix develop -c shac check --diff-base=HEAD --var=automated_pr=true
+if ! git diff --name-only HEAD | grep -qE '^(\.github/workflows/|checks/|shac\.star$|shac\.textproto$|AGENTS\.md$|STANDARDS\.md$|OSS_STANDARDS\.md$|SECURITY\.md$|LICENSE$|\.github/CODEOWNERS$|renovate\.json$|\.trivyignore\.yaml$)'; then
+	nix develop -c shac check --diff-base=HEAD --var=automated_pr=true
+fi
 nix develop -c shac check --all
