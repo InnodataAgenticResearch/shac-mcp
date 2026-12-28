@@ -88,7 +88,7 @@
           npmRoot = "docs";
           npmDeps = pkgs.fetchNpmDeps {
             src = ./docs;
-            hash = "sha256-5Z/pa5X4sygAjbAiptDcViXhtqYJsh5pK3h6rkWsS6Q=";
+            hash = "sha256-vTfD1NjIqgmL+0G6zGIH9rSpjhLHjCTX0Bb5RmHZb+U=";
           };
           nativeBuildInputs = [
             pkgs.nodejs_22
