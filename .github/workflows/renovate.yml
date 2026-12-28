@@ -19,7 +19,7 @@ jobs:
   renovate:
     permissions:
       contents: read
-    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-renovate-nix.yml@dfd655d0ac3487405aa30a97cbf844522eae2753 # main
+    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-renovate-nix.yml@195b9f3d7161550e25331ca37f55df4008384245 # main
     with:
       dry_run: ${{ inputs.dry_run || '' }}
       updater_app_id: ${{ vars.UPDATER_APP_ID }}

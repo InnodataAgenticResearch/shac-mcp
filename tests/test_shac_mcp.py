@@ -2371,7 +2371,19 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
     )
     fake_nix.chmod(0o755)
     fake_uv = fake_bin / "uv"
-    fake_uv.write_text(f"#!{bash_bin}\nexit 0\n", encoding="utf-8")
+    fake_uv.write_text(
+        f"#!{bash_bin}\n"
+        "set -euo pipefail\n"
+        "while [[ $# -gt 0 ]]; do\n"
+        '  if [[ "$1" == "-o" ]]; then\n'
+        '    printf "ruff==0.17.6 --hash=sha256:drifted\\n" > "$2"\n'
+        "    exit 0\n"
+        "  fi\n"
+        "  shift\n"
+        "done\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
     fake_uv.chmod(0o755)
 
     def _init_repo(name: str, *, detached: bool = False) -> Path:
@@ -2383,6 +2395,10 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
         (repo / "flake.nix").write_text("{}\n", encoding="utf-8")
         (repo / "nix" / "shac.nix").write_text('version = "0.1.77";\n', encoding="utf-8")
         (repo / "docs" / "package.json").write_text("{}\n", encoding="utf-8")
+        (repo / ".github" / "requirements-ci.txt").write_text(
+            "ruff==0.17.6 --hash=sha256:locked\n",
+            encoding="utf-8",
+        )
         (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
         (repo / "checks" / "policy.star").write_text("# policy\n", encoding="utf-8")
         (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
@@ -2440,9 +2456,24 @@ def test_renovate_post_upgrade_blast_radius_branch_and_path_gating(tmp_path: Pat
         (r_gha / ".github" / "workflows" / "ci.yml").write_text("name: CI v2\n", encoding="utf-8")
         p1, c1 = _run_script(r_gha, data_file_content=br, fail_on_auto=True)
         assert p1.returncode == 0, p1.stderr
+        assert "sha256:locked" in (r_gha / ".github" / "requirements-ci.txt").read_text(
+            encoding="utf-8",
+        )
         assert "develop -c shac test" in c1
         assert "develop -c shac check --all" in c1
         assert not any("--var=automated_pr=true" in c for c in c1)
+
+    r_req = _init_repo("lockstep-req-refresh")
+    (r_req / "pyproject.toml").write_text("[project]\nname = 'y'\n", encoding="utf-8")
+    p_req, _ = _run_script(
+        r_req,
+        data_file_content="renovate/lockstep-toolchain-and-deps",
+        fail_on_auto=False,
+    )
+    assert p_req.returncode == 0, p_req.stderr
+    assert "sha256:drifted" in (r_req / ".github" / "requirements-ci.txt").read_text(
+        encoding="utf-8",
+    )
 
     # 2. HEAD=main + dataFile renovate/major-* with >128 KB workflow diff has zero SIGPIPE
     r_maj = _init_repo("major-wf")

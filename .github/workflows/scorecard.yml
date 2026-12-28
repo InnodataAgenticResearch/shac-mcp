@@ -21,6 +21,6 @@ jobs:
       issues: read
       pull-requests: read
       statuses: read
-    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-scorecard.yml@dfd655d0ac3487405aa30a97cbf844522eae2753 # main
+    uses: InnodataAgenticResearch/.github/.github/workflows/reusable-scorecard.yml@195b9f3d7161550e25331ca37f55df4008384245 # main
     with:
       publish_results: true
