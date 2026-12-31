@@ -10,7 +10,7 @@ permissions: {}
 
 jobs:
   python:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     strategy:
@@ -43,7 +43,7 @@ jobs:
           PYTHONPATH=src python -c 'from pathlib import Path; from shac_mcp.server import sync_runtime_docs; r = sync_runtime_docs(Path("."), design_file="docs/ARCHITECTURE.md", check_only=True); assert r["ok"], r'
 
   trivy:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
@@ -61,7 +61,7 @@ jobs:
           exit-code: "1"
 
   nix:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
